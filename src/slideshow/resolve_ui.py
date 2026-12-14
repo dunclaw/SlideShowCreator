@@ -10,8 +10,9 @@ from .auto_mix import resolve_auto
 from .folder_project import SlideEdit, project_from_folder, slide_paths
 from .layout import plan_layout
 from .resolve_bridge import ResolveContext
+from .resolve_look import LookControls
 from .timeline_builder import _timeline_fps, build_slideshow
-from .transitions import registered_kinds, resolve_duration_frames
+from .transitions import resolve_duration_frames
 
 
 CAPTION_POSITIONS = ("top", "center", "bottom")
@@ -67,27 +68,6 @@ def _photo_editor(ui):
     ])
 
 
-def _look_controls(ui):
-    return ui.VGroup([
-        ui.Label({"Text": "<b>Look</b>", "Weight": 0}),
-        ui.HGroup([
-            ui.Label({"Text": "Transition", "Weight": 0}),
-            ui.ComboBox({"ID": "Transition"}),
-        ]),
-        ui.CheckBox({
-            "ID": "Stacked",
-            "Text": "Stack photos (tilt each print over earlier photos)",
-            "Checked": False,
-            "Weight": 0,
-        }),
-        ui.Label({
-            "Text": "Auto mixes transitions, favoring dissolves and fades.",
-            "WordWrap": True,
-            "Weight": 0,
-        }),
-    ])
-
-
 class SlideshowDialog:
     def __init__(self, context, ui, dispatcher):
         self.context = context
@@ -95,12 +75,13 @@ class SlideshowDialog:
         self._paths = []
         self._current_path = None
         self._edits = {}
-        self.transition_kinds = ["auto", "none"] + list(registered_kinds())
+        self.look = LookControls(ui)
+        self.transition_kinds = self.look.transition_kinds
         self.window = dispatcher.AddWindow(
             {
                 "ID": "SlideShowCreator",
                 "WindowTitle": "SlideShowCreator",
-                "Geometry": [100, 90, 900, 410],
+                "Geometry": [100, 70, 900, 520],
             },
             ui.VGroup([
                 ui.HGroup([
@@ -127,7 +108,7 @@ class SlideshowDialog:
                     "WordWrap": True,
                     "Weight": 0,
                 }),
-                ui.HGroup([_photo_editor(ui), _look_controls(ui)]),
+                ui.HGroup([_photo_editor(ui), self.look.group]),
                 ui.TextEdit({
                     "ID": "Status", "ReadOnly": True,
                     "PlainText": "Choose a folder to see its photos.",
@@ -141,10 +122,7 @@ class SlideshowDialog:
         if self.window is None:
             raise RuntimeError("Resolve UI Manager could not create the SlideShowCreator dialog.")
         self.items = self.window.GetItems()
-        self.items["Transition"].AddItems(
-            ["Auto (mix)", "None (hard cuts)"] + list(registered_kinds())
-        )
-        self.items["Transition"].CurrentIndex = self.transition_kinds.index("dissolve")
+        self.look.setup(self.window, self.items)
         self.items["CaptionPosition"].AddItems([p.title() for p in CAPTION_POSITIONS])
         self._set_photos([])
         self.window.On.SlideShowCreator.Close = self.close
@@ -246,15 +224,15 @@ class SlideshowDialog:
             project = project_from_folder(
                 self.items["Folder"].Text,
                 self.items["Seconds"].Text,
-                self.transition_kinds[self.items["Transition"].CurrentIndex],
+                self.look.transition_kind,
                 self.items["Name"].Text,
-                stacked=self.items["Stacked"].Checked,
                 total_length=self.items["TotalLength"].Text,
                 slide_edits=self._edits,
             )
             paths = [item.path for item in project.items]
             if paths != self._paths:
                 self._set_photos(paths)
+            self.look.apply(project)
             # Resolve may have changed projects while this dialog was open.
             resolve_project = self.context.project
             if project.target_total_duration_seconds is not None:

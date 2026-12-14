@@ -79,34 +79,55 @@ you can leave all the other fields alone.
 
 Images in the folder are sorted alphabetically; subfolders are not scanned.
 Supported extensions: JPG/JPEG, PNG, TIF/TIFF, BMP, WebP, HEIC (actual import
-support depends on Resolve). **Auto** favors dissolves and fades, avoids
-repeating adjacent effects, and reserves flourishes like page turns for
-longer stills. The transition selector doesn't turn on slide motion.
+support depends on Resolve).
 
-For 3D turns, `page_turn` lays down the incoming photo and `page_turn_away`
-lifts the outgoing photo. `page_turn_slide` adds diagonal travel,
-`page_turn_zoom` brings the page toward the camera, `flip_chart` swings down
-from the top, `page_turn_roll` tilts the page, and `page_curl` bends the
-sheet. These movements settle before the cut without changing the photo's
-framing or its ongoing pan and zoom.
+### Look
 
-The project JSON stores an integer `seed` (default `0`, including older
-projects). Rebuilding the same project with the same media and frame rate
-repeats the mix; change the seed for a different mix. Set `default_motion.kind`
-to `auto` for pans and zooms on stills of at least one second. Auto leaves
-video motion alone and uses gentler transitions on either side of video.
-Explicit transitions and motions override Auto.
+The defaults show the whole photo without motion, leave the bars transparent
+and dissolve between slides. You can change the look for the whole show:
+
+- **Framing:** **Fit** keeps the whole photo. **Fill** crops the edges to
+  cover the frame. Choose a **Background** for uncovered areas: transparent,
+  a solid color, a blurred copy of the photo or earlier photos. Use the color
+  picker to choose the solid color or the base beneath earlier photos. Fill needs
+  no background unless you tilt prints with **Stack photos** or **Throw a print**.
+- **Motion:** **Auto** mixes pans and zooms on stills of at least one second.
+  Choose **Pan**, **Zoom in** or **Zoom out** to set the direction yourself.
+  **Center** zooms straight in or out. **Intensity** runs from gentle (50%)
+  to strong (200%); 100% is the usual amount of movement.
+- **Transition:** **Auto (mix)** favors dissolves and fades, avoids repeating
+  adjacent effects and reserves flourishes like page turns for longer stills.
+  It doesn't turn on slide motion. **Automatic** length follows the slide
+  length. **Fixed** requests a positive whole number of frames; short slides
+  can reduce the overlap. Choose **None (hard cuts)** for no overlap.
+- **Variation:** change this number for a different Auto mix or different
+  print tilts. Reuse it with the same photos, settings and frame rate to
+  repeat the result. This is the project's `seed` (default `0`).
+
+For 3D turns, **Page turn (lay down)** brings in the next photo and
+**Page turn (lift away)** lifts the outgoing photo. Try a page turn with
+a diagonal slide, a zoom toward the camera or a tilt. **Flip chart** swings
+down from the top and **Page curl** bends the sheet. These movements settle
+before the cut without changing the photo's framing or ongoing pan and zoom.
+
+In project JSON, `default_motion.kind` and `default_transition.kind` can
+each be `auto`. Auto leaves video motion alone and uses gentler transitions
+on either side of video. Explicit transitions and motions override Auto.
 
 Check **Stack photos** to give each print a small tilt, offset and scale.
-Choose **throw** for a diagonal toss that overshoots and settles. Without
+Choose **Throw a print** for a diagonal toss that overshoots and settles. Without
 the checkbox, only photos arriving by throw receive a pose. Auto never
 selects throw. Poses use the same project `seed` independently of Auto.
 
-The checkbox saves `framing.stacked: true` and `framing.backdrop: "accumulate"`.
+The checkbox selects **Earlier photos** and saves `framing.stacked: true`
+and `framing.backdrop: "accumulate"`. Choose **Earlier photos** without
+checking the box to keep previous photos without tilting every print.
 Accumulate keeps up to eight earlier photos over `framing.backdrop_color`
 (black by default), excluding photos that moved or faded away. In JSON
 you can choose another backdrop independently of the poses. Old projects
 keep their original framing.
+
+### Build records and errors
 
 Each build saves a `project.json` before modifying Resolve, under
 `SlideShowCreator/projects/<build-id>` in the user's local application data

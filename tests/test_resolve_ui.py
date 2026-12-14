@@ -9,7 +9,10 @@ import pytest
 
 from slideshow import resolve_ui
 from slideshow.folder_project import gather_images, project_from_folder
-from slideshow.project_model import SlideshowProject, TitleSpec
+from slideshow.project_model import (
+    FramingSettings, MotionChoice, SlideshowProject, TitleSpec, TransitionChoice,
+)
+from slideshow.transitions import registered_kinds
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,9 +158,44 @@ def dialog(images, monkeypatch, tmp_path):
     return dialog
 
 
+def select(dialog, key, label):
+    combo = dialog.items[key]
+    combo.CurrentIndex = combo.values.index(label)
+
+
+def test_default_look_preserves_folder_settings_and_offers_every_transition_once(dialog):
+    project = SlideshowProject()
+    dialog.look.apply(project)
+    assert project == SlideshowProject()
+    assert not any(dialog.items[key].Enabled for key in (
+        "BackdropColor", "Direction", "Intensity", "TransitionFrames", "Seed",
+    ))
+    assert sorted(dialog.transition_kinds) == sorted(["auto", *registered_kinds()])
+    labels = dialog.items["Transition"].values
+    assert len(set(labels)) == len(dialog.transition_kinds)
+    assert not any("_" in label for label in labels)
+    select(dialog, "Transition", "Page turn (lift away)")
+    dialog.look.apply(project)
+    assert project.default_transition == TransitionChoice("page_turn_away")
+
+
 def test_build_saves_json_before_using_existing_builder(dialog, monkeypatch, tmp_path):
-    dialog.items["Transition"].CurrentIndex = dialog.transition_kinds.index("auto")
+    select(dialog, "Transition", "Auto (mix)")
+    select(dialog, "TransitionLength", "Fixed")
+    assert dialog.items["TransitionFrames"].Enabled
+    dialog.items["TransitionFrames"].Text = "18"
+    select(dialog, "Framing", "Fill (crop to frame)")
     dialog.items["Stacked"].Checked = True
+    dialog.window.On.Stacked.Clicked({})
+    assert not dialog.items["Backdrop"].Enabled and dialog.items["BackdropColor"].Enabled
+    dialog.items["BackdropColor"].Color = {"R": 0.25, "G": 0.5, "B": 0.75, "A": 1}
+    select(dialog, "Motion", "Auto")
+    assert not dialog.items["Direction"].Enabled and dialog.items["Intensity"].Enabled
+    dialog.items["Intensity"].Value = 50
+    dialog.window.On.Intensity.ValueChanged({})
+    assert dialog.items["IntensityValue"].Text == "50%"
+    assert dialog.items["Seed"].Enabled
+    dialog.items["Seed"].Value = 14
     dialog.items["TotalLength"].Text = "1:30.5"
     dialog.items["PhotoSeconds"].Text = "5.5"
     dialog.items["Caption"].Text = "Arrival"
@@ -176,8 +214,10 @@ def test_build_saves_json_before_using_existing_builder(dialog, monkeypatch, tmp
         assert len(records) == 1
         saved = SlideshowProject.load_from_file(str(records[0]))
         assert saved.to_dict() == project.to_dict()
-        assert saved.default_transition.kind == "auto"
-        assert saved.framing.stacked and saved.framing.backdrop == "accumulate"
+        assert saved.default_transition == TransitionChoice("auto", 18)
+        assert saved.framing == FramingSettings("fill", "accumulate", (0.25, 0.5, 0.75), True)
+        assert saved.default_motion == MotionChoice("auto")
+        assert saved.motion_intensity == 0.5 and saved.seed == 14
         assert saved.target_total_duration_seconds == 90.5
         first, second = saved.items
         assert first.duration_seconds == 5.5 and first.locked_duration
@@ -197,26 +237,92 @@ def test_build_saves_json_before_using_existing_builder(dialog, monkeypatch, tmp
     assert dialog.items["Close"].Enabled
 
 
+def test_background_follows_visible_edges_and_restores_the_fit_choice(dialog):
+    project = SlideshowProject()
+    select(dialog, "Backdrop", "Solid color")
+    assert dialog.items["BackdropColor"].Enabled
+    dialog.items["BackdropColor"].Color = {"R": 0.1, "G": 0.2, "B": 0.3}
+    dialog.items["Stacked"].Checked = True
+    dialog.window.On.Stacked.Clicked({})
+    select(dialog, "Framing", "Fill (crop to frame)")
+    dialog.items["Stacked"].Checked = False
+    dialog.window.On.Stacked.Clicked({})
+    assert not dialog.items["Backdrop"].Enabled and not dialog.items["BackdropColor"].Enabled
+    dialog.look.apply(project)
+    assert project.framing == FramingSettings(mode="fill")
+
+    select(dialog, "Transition", "Throw a print")
+    assert dialog.items["Backdrop"].Enabled and dialog.items["Seed"].Enabled
+    dialog.look.apply(project)
+    assert project.framing == FramingSettings("fill", "solid", (0.1, 0.2, 0.3))
+    select(dialog, "Framing", "Fit (whole photo)")
+    select(dialog, "Backdrop", "Blurred photo")
+    assert not dialog.items["BackdropColor"].Enabled
+    dialog.look.apply(project)
+    assert project.framing == FramingSettings(backdrop="blur")
+    select(dialog, "Backdrop", "Earlier photos")
+    dialog.look.apply(project)
+    assert project.framing == FramingSettings(backdrop="accumulate", backdrop_color=(0.1, 0.2, 0.3))
+
+
+def test_pan_moves_by_default_and_disabled_settings_do_not_leak_into_cuts(dialog):
+    project = SlideshowProject()
+    select(dialog, "Motion", "Pan")
+    assert dialog.items["Direction"].Enabled
+    assert "Center" not in dialog.items["Direction"].values
+    dialog.items["Intensity"].Value = 200
+    dialog.look.apply(project)
+    assert project.default_motion == MotionChoice("pan", "left")
+    assert project.motion_intensity == 2
+    select(dialog, "Motion", "Zoom in")
+    select(dialog, "Direction", "Down right")
+    dialog.look.apply(project)
+    assert project.default_motion == MotionChoice("zoom_in", "down_right")
+    select(dialog, "Motion", "Zoom out")
+    dialog.look.apply(project)
+    assert project.default_motion == MotionChoice("zoom_out", "center")
+
+    select(dialog, "TransitionLength", "Fixed")
+    dialog.items["TransitionFrames"].Text = "bad"
+    select(dialog, "Transition", "None (hard cuts)")
+    select(dialog, "Motion", "None")
+    assert not dialog.items["TransitionLength"].Enabled
+    assert not dialog.items["TransitionFrames"].Enabled
+    dialog.look.apply(project)
+    assert project.default_transition == TransitionChoice("none")
+    assert project.default_motion.is_static() and project.motion_intensity == 1
+
+
 @pytest.mark.parametrize(
-    "field,value,message",
+    "key,attribute,value,message",
     [
-        ("Seconds", "nan", "finite, positive"),
-        ("PhotoSeconds", "0", "a.jpg: fixed duration"),
-        ("CaptionSeconds", "inf", "a.jpg: caption duration"),
-        ("TotalLength", "1:60", "minutes:seconds"),
-        ("TotalLength", "-1", "finite, positive"),
-        ("TotalLength", "0.1", "Cannot fit"),
+        ("Seconds", "Text", "nan", "finite, positive"),
+        ("PhotoSeconds", "Text", "0", "a.jpg: fixed duration"),
+        ("CaptionSeconds", "Text", "inf", "a.jpg: caption duration"),
+        ("TotalLength", "Text", "1:60", "minutes:seconds"),
+        ("TotalLength", "Text", "-1", "finite, positive"),
+        ("TotalLength", "Text", "2", "Cannot fit"),
+        ("Transition", "_index", -1, "Choose a transition"),  # Unset without emitting an event.
+        ("TransitionFrames", "Text", "0", "positive whole number of frames"),
+        ("TransitionFrames", "Text", "1.5", "positive whole number of frames"),
+        ("BackdropColor", "Color", {"R": 1}, "Choose a background color"),
+        ("Intensity", "Value", float("nan"), "Intensity"),
+        ("Seed", "Value", 1.5, "Variation"),
     ],
 )
 def test_invalid_input_does_not_build_or_write_records(
-    dialog, monkeypatch, tmp_path, field, value, message
+    dialog, monkeypatch, tmp_path, key, attribute, value, message
 ):
     def unexpected(*args, **kwargs):
         pytest.fail("Invalid input must not reach Resolve")
 
     monkeypatch.setattr(resolve_ui, "build_slideshow", unexpected)
     dialog.items["Caption"].Text = "Arrival"
-    dialog.items[field].Text = value
+    select(dialog, "TransitionLength", "Fixed")
+    dialog.items["TransitionFrames"].Text = "48"  # A 2s target fits only with a shorter overlap.
+    select(dialog, "Motion", "Auto")
+    select(dialog, "Backdrop", "Solid color")
+    setattr(dialog.items[key], attribute, value)
     dialog.items["Photo"].CurrentIndex = 1
     dialog.build({})
     assert message in dialog.items["Status"].PlainText
