@@ -19,7 +19,7 @@ def main():
         python = config["python"]
         log = Path(config["log"])
         if not Path(python).is_file():
-            raise ValueError("Sidecar Python not found: {0}".format(python))
+            raise ValueError("SlideShowCreator's Python is missing: {0}".format(python))
         log.parent.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
         env.pop("PYTHONHOME", None)
@@ -34,8 +34,9 @@ def main():
     except (OSError, ValueError, KeyError, TypeError) as exc:
         message = (
             "SlideShowCreator could not start: {0}\n"
-            "Create the sidecar venv and run scripts\\install_resolve_launcher.py "
-            "with its Python (see README). Expected configuration: {1}"
+            "On Windows, reopen Setup.js in the extracted SlideShowCreator folder "
+            "and choose Install or repair. For a developer installation, see the README "
+            "for scripts\\install_resolve_launcher.py. Expected configuration: {1}"
         ).format(exc, config_path)
         print(message, file=sys.stderr)
         # Resolve injects these handles; do not import its SDK into the host Python.

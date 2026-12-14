@@ -206,7 +206,7 @@ def test_launcher_missing_setup_is_actionable(tmp_path, capsys):
     load_launcher(tmp_path)()
     error = capsys.readouterr().err
     assert "could not start" in error
-    assert "install_resolve_launcher.py" in error
+    assert "Setup.js" in error and "Install or repair" in error
     assert str(tmp_path / "SlideShowCreator.json") in error
 
 
@@ -238,7 +238,7 @@ def test_launcher_deleted_venv_is_actionable(tmp_path, capsys):
         encoding="utf-8",
     )
     load_launcher(tmp_path)()
-    assert "Sidecar Python not found" in capsys.readouterr().err
+    assert "Python is missing" in capsys.readouterr().err
 
 
 def test_launcher_malformed_config_is_actionable(tmp_path, capsys):
