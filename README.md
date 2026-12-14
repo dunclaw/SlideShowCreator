@@ -2,8 +2,8 @@
 
 A DaVinci Resolve slideshow creator with a native UI Manager dialog launched
 from Resolve's Scripts menu. Inspired by Windows Movie Maker, with rich
-Fusion-driven transitions. The builder and CLI also support soundtracks, beat
-sync and total-duration fitting. Music controls in the dialog are still planned.
+Fusion-driven transitions. Choose a soundtrack, fit the slideshow to its
+length and optionally align transitions to the music.
 
 ## Goals
 
@@ -127,7 +127,32 @@ Accumulate keeps up to eight earlier photos over `framing.backdrop_color`
 you can choose another backdrop independently of the poses. Old projects
 keep their original framing.
 
-### Build records and errors
+### Adding music
+
+Use **Choose music...** for one local track (for example WAV, MP3 or FLAC).
+The dialog shows its duration. **Clear** returns to a silent slideshow.
+Music starts with the first photo on A1. Short tracks end naturally; longer
+tracks are trimmed with a one-second fade. The original file is unchanged.
+
+- **Fit slides to music** adjusts photos without fixed times to end with the
+  song. Leave **Total length** blank when fitting. For a different length,
+  turn off fitting and enter your own total. If the song is too short,
+  shorten the transitions or clear some fixed times.
+- **Align cuts to** moves cuts or transition centers to nearby **Beats**,
+  **Downbeats** (estimated first beats of 4/4 bars) or **Onsets** (the start
+  of sounds). **Max shift (s)** limits the change in seconds. With no safe
+  match, a cut stays put. Alignment never moves a cut next to a fixed-time
+  photo. You can combine alignment with fitting.
+- **Off** skips beat detection, even when fitting. With alignment on,
+  **Create timeline** analyzes the track and reports the tempo when found.
+  The first analysis can take a while. **Cancel and close** stops the build
+  during preparation; don't switch Resolve projects while building.
+
+Keep the original music file in place. `SlideShowCreator/music` in your local
+application data directory holds reusable analysis and any decoded or faded
+WAVs that Resolve links to directly. Do not delete those WAVs while in use.
+
+### Build records and troubleshooting
 
 Each build saves a `project.json` before modifying Resolve, under
 `SlideShowCreator/projects/<build-id>` in the user's local application data
@@ -255,7 +280,7 @@ cache: these decoded or faded copies are **linked Resolve media**, not
 temporary files. Rebuilds require only the original source, the prepared
 media and (for snapping) the JSON cache, not the audio extra.
 
-Still to come: per-clip motion controls (Ken Burns) and the music picker.
+Still to come: per-clip motion controls (Ken Burns).
 
 ## Target environment
 

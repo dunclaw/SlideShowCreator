@@ -6,13 +6,11 @@ import sys
 import traceback
 import uuid
 
-from .auto_mix import resolve_auto
 from .folder_project import SlideEdit, project_from_folder, slide_paths
-from .layout import plan_layout
 from .resolve_bridge import ResolveContext
 from .resolve_look import LookControls
-from .timeline_builder import _timeline_fps, build_slideshow
-from .transitions import resolve_duration_frames
+from .resolve_music import MusicControls, music_group
+from .timeline_builder import _timeline_fps, build_slideshow, plan_timeline
 
 
 CAPTION_POSITIONS = ("top", "center", "bottom")
@@ -32,9 +30,7 @@ def project_directory():
 def validate_timing(project, fps):
     """Check the requested fit with still-image overlaps before importing any media."""
     try:
-        plan_layout(
-            resolve_auto(project, fps=fps), fps=fps, resolve_duration=resolve_duration_frames
-        )
+        plan_timeline(project, fps)
     except ValueError as exc:
         raise ValueError(
             f"{exc} Try changing the total length or clearing fixed photo times."
@@ -81,7 +77,7 @@ class SlideshowDialog:
             {
                 "ID": "SlideShowCreator",
                 "WindowTitle": "SlideShowCreator",
-                "Geometry": [100, 70, 900, 520],
+                "Geometry": [100, 60, 900, 610],
             },
             ui.VGroup([
                 ui.HGroup([
@@ -109,6 +105,7 @@ class SlideshowDialog:
                     "Weight": 0,
                 }),
                 ui.HGroup([_photo_editor(ui), self.look.group]),
+                music_group(ui),
                 ui.TextEdit({
                     "ID": "Status", "ReadOnly": True,
                     "PlainText": "Choose a folder to see its photos.",
@@ -125,6 +122,10 @@ class SlideshowDialog:
         self.look.setup(self.window, self.items)
         self.items["CaptionPosition"].AddItems([p.title() for p in CAPTION_POSITIONS])
         self._set_photos([])
+        self.music = MusicControls(
+            self.window, self.items, context, project_directory().parent / "music"
+        )
+        self.building = False
         self.window.On.SlideShowCreator.Close = self.close
         self.window.On.Close.Clicked = self.close
         self.window.On.Browse.Clicked = self.browse
@@ -136,6 +137,7 @@ class SlideshowDialog:
         self.window.On.Build.Clicked = self.build
 
     def close(self, event):
+        self.music.close()
         self.dispatcher.ExitLoop()
 
     def browse(self, event):
@@ -215,10 +217,8 @@ class SlideshowDialog:
         self.items["CaptionSeconds"].Text = ""
 
     def build(self, event):
-        for key in ("Build", "Browse", "Refresh", "Close"):
-            self.items[key].Enabled = False
-        started_build = False
-        saved_path = None
+        if self.building or self.music.pending or self.music.closed:
+            return
         try:
             self._remember_photo()
             project = project_from_folder(
@@ -233,17 +233,31 @@ class SlideshowDialog:
             if paths != self._paths:
                 self._set_photos(paths)
             self.look.apply(project)
-            # Resolve may have changed projects while this dialog was open.
-            resolve_project = self.context.project
-            if project.target_total_duration_seconds is not None:
-                validate_timing(project, _timeline_fps(resolve_project))
+            if self.items["MusicFile"].Text:
+                self.music.prepare(project, self._create)
+            else:
+                if project.target_total_duration_seconds is not None:
+                    validate_timing(project, _timeline_fps(self.context.project))
+                self._create(project, self.context)
+        except Exception as exc:
+            traceback.print_exc()
+            self.items["Status"].PlainText = "Could not create timeline: {0}".format(exc)
+
+    def _create(self, project, context, **options):
+        self.building = True
+        for key in ("Build", "Browse", "Refresh", "Close"):
+            self.items[key].Enabled = False
+        started_build = False
+        saved_path = None
+        try:
+            resolve_project = context.project
             path = project_directory() / uuid.uuid4().hex / "project.json"
             path.parent.mkdir(parents=True)
             project.save_to_file(str(path))
             saved_path = path
             self.items["Status"].PlainText = "Building {0} slides...".format(len(project.items))
             started_build = True
-            result = build_slideshow(project, context=ResolveContext(self.context.resolve))
+            result = build_slideshow(project, context=context, **options)
             self.items["Status"].PlainText = (
                 "Created timeline {0!r} in project {1!r} from {2} images.\n"
                 "Build record: {3}".format(
@@ -259,6 +273,7 @@ class SlideshowDialog:
                 message += "\nBuild record: {0}".format(saved_path)
             self.items["Status"].PlainText = message
         finally:
+            self.building = False
             for key in ("Build", "Browse", "Refresh", "Close"):
                 self.items[key].Enabled = True
 
@@ -267,6 +282,7 @@ class SlideshowDialog:
         try:
             self.dispatcher.RunLoop()
         finally:
+            self.music.close()
             self.window.Hide()
 
 
