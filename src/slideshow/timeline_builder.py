@@ -668,11 +668,20 @@ class TimelineBuilder:
                     incoming_on_top=_incoming_on_top(layout, index),
                 )
             )
-        result.transition_plans = plans
 
         framing = project.framing
         frame_size = _timeline_frame_size(self.context.project)
         poses = _resting_poses(project, plans, frame_size)
+        clip_overhang = framing.mode == "fill" and any(poses)
+        for index, plan in enumerate(plans):
+            if plan and plan.outgoing.page_turn and poses[index] and plan.incoming.is_empty():
+                # A tilted page cannot hide every corner of the next print.
+                # Reveal it over the existing pile as the page begins to lift.
+                reveal = max(1, round((plan.duration_frames - 1) / 3))
+                plans[index] = replace(
+                    plan, incoming=replace(plan.incoming, blend=[(0, 0.0), (reveal, 1.0)])
+                )
+        result.transition_plans = plans
         pile = deque(maxlen=ACCUMULATE_MAX_DEPTH)
 
         for position, placed in enumerate(clips):
@@ -705,6 +714,7 @@ class TimelineBuilder:
                 frame_size,
                 placed.track_index,
                 backdrop_sources=pile,
+                clip_overhang=clip_overhang,
             )
             if (
                 lead_in_plan is None
@@ -738,6 +748,7 @@ class TimelineBuilder:
                     frame_size,
                     LOWER_TRACK,
                     backdrop_sources=pile,
+                    clip_overhang=clip_overhang,
                 )
                 clip_framing = (
                     replace(lower_framing, backdrop_fades=True)
@@ -777,6 +788,7 @@ class TimelineBuilder:
         frame_size: Tuple[int, int],
         track_index: int,
         backdrop_sources: Sequence[Tuple[Any, ...]] = (),
+        clip_overhang: bool = False,
     ) -> Optional[Framing]:
         """Build the per-clip :class:`Framing`, or ``None`` if it can't be sized.
 
@@ -808,6 +820,7 @@ class TimelineBuilder:
             source_width=source_size[0],
             source_height=source_size[1],
             mode=settings.mode,
+            clip_overhang=clip_overhang,
             backdrop_kind=settings.backdrop if on_lower_track else "none",
             backdrop_color=settings.backdrop_color,
             backdrop_sources=(

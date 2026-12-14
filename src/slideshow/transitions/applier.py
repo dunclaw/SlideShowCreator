@@ -341,6 +341,8 @@ class Framing:
     #: (carrying an identical backdrop) shows through; lower-track clips keep
     #: theirs outside every fade so it never dims.
     backdrop_fades: bool = False
+    #: Clip oversized Fill photos before posing them, including pile copies.
+    clip_overhang: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in FRAMING_MODES:
@@ -594,6 +596,7 @@ def build_comp_graph(comp: Any, spec: CompSpec) -> Dict[str, Any]:
                 frame_size=(spec.framing.frame_width, spec.framing.frame_height),
                 source_size=(spec.framing.source_width, spec.framing.source_height),
                 mode=spec.framing.mode,
+                clip_overhang=spec.framing.clip_overhang,
                 backdrop=spec.framing.backdrop_kind,
                 color=spec.framing.backdrop_color,
                 backdrop_sources=spec.framing.backdrop_sources,
@@ -652,6 +655,7 @@ def build_comp_graph(comp: Any, spec: CompSpec) -> Dict[str, Any]:
             frame_size=(spec.framing.frame_width, spec.framing.frame_height),
             source_size=(spec.framing.source_width, spec.framing.source_height),
             mode=spec.framing.mode,
+            clip_overhang=spec.framing.clip_overhang,
             backdrop=spec.framing.backdrop_kind,
             color=spec.framing.backdrop_color,
             backdrop_sources=spec.framing.backdrop_sources,

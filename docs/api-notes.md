@@ -585,6 +585,22 @@ Two consequences that are easy to get wrong:
   instead of assuming 16:9 — and why a photo's own aspect currently decides
   where the page-turn hinge lands.
 
+## Fill needs a real crop before posing a print
+
+In Resolve 21.0.3, a frame-sized Fusion `Merge` still retains pixels outside
+its canvas. A downstream 2D `Transform` can expose them when shrinking or
+rotating a Fill photo; the 3D page texture cannot. The photo then changes
+shape at the track cut even with identical transform values. For posed Fill
+shows, insert `Crop` after an oversized `BetterResize` and before the canvas
+merge, with `KeepCentered = 1` and `XSize` / `YSize` set to the frame size.
+Do the same for each oversized Accumulate copy. Check actual frames with
+`Project.ExportCurrentFrameAsStill` on both sides of the cut, not just spline
+readbacks.
+
+At a peel, a newly exposed print may extend beyond the edges of the still-flat
+page above it. Fade in that lower photo as the page starts lifting, keeping
+the pile underneath opaque.
+
 ## `Loader` works inside Resolve and reports source dimensions
 
 `comp.AddTool("Loader")` succeeds in Resolve 20.3.3 and reads an arbitrary

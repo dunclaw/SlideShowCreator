@@ -883,7 +883,7 @@ class TestSourceSize:
 
 def test_throw_lands_on_the_same_print_in_the_body_page_turn_and_pile(applied_specs):
     project = _overlap_project(4, kind="throw", frames=12)
-    project.framing = FramingSettings(stacked=True, backdrop="accumulate")
+    project.framing = FramingSettings(mode="fill", stacked=True, backdrop="accumulate")
     project.items[1].outgoing_transition = TransitionChoice("page_turn", 12)
     project.items[2].outgoing_transition = TransitionChoice("page_turn_away", 12)
     result = _build_framed(project)
@@ -902,6 +902,7 @@ def test_throw_lands_on_the_same_print_in_the_body_page_turn_and_pile(applied_sp
     assert 0 < body.transform.size[0][1] < 1
 
     assert page.page_turn and peel.page_turn
+    assert all(s.framing.clip_overhang for s in (thrown, body, page, flat, peel, last))
     for name in ("center", "size", "angle"):
         expected = getattr(flat.transform, name)
         assert getattr(page.motion, name) == getattr(peel.motion, name) == expected
@@ -910,6 +911,10 @@ def test_throw_lands_on_the_same_print_in_the_body_page_turn_and_pile(applied_sp
     )
     # The peeled print has left the table; it must not pop back underneath.
     assert last.framing.backdrop_sources == flat.framing.backdrop_sources
+    # The next print's exposed corners must not pop in on the first flat frame.
+    assert last.blend[0] == (0, 0.0)
+    assert 0 < last.blend[-1][0] < peel.length_frames and last.blend[-1][1] == 1.0
+    assert not last.framing.backdrop_fades
 
 
 def test_throw_opts_in_only_the_arriving_print_and_keeps_its_motion(applied_specs):
