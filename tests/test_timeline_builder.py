@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call as mock_call
 
 import pytest
 
@@ -31,6 +31,7 @@ from slideshow.project_model import (
     MediaItem,
     MotionChoice,
     SlideshowProject,
+    TitleSpec,
     TransitionChoice,
 )
 from slideshow.resolve_bridge import ResolveContext
@@ -450,14 +451,112 @@ def test_no_extra_track_when_every_transition_is_a_cut():
     ctx, project, mp, _new, timeline = _wire_mock_context()
     _serve_one_at_a_time(mp, _mock_media(["s0.jpg", "s1.jpg"]))
 
-    result = tb.TimelineBuilder(
-        _overlap_project(2, kind="none", frames=0), context=ctx
-    ).build()
+    proj = _overlap_project(2, kind="none", frames=0)
+    proj.items[0].title = TitleSpec("  ")
+    result = tb.TimelineBuilder(proj, context=ctx).build()
 
     timeline.AddTrack.assert_not_called()
+    timeline.InsertFusionTitleIntoTimeline.assert_not_called()
     infos = [call.args[0][0] for call in mp.AppendToTimeline.call_args_list]
     assert [i["trackIndex"] for i in infos] == [1, 1]
     assert result.comps_applied == 0
+
+
+def _text_plus_item(start, duration):
+    item = MagicMock()
+    item.GetStart.return_value = start
+    item.GetDuration.return_value = duration
+    item.GetTrackTypeAndIndex.return_value = ["video", 3]
+    item.GetFusionCompNameList.return_value = ["Composition 1"]
+    comp = item.LoadFusionCompByName.return_value
+    tool = MagicMock()
+    comp.GetToolList.return_value = {1: tool}
+    inputs = {}
+
+    def set_input(key, value):
+        # Fusion reads a point back as a 1-based table, not a Python list.
+        inputs[key] = dict(enumerate(value, 1)) if key == "Center" else value
+
+    tool.SetInput.side_effect = set_input
+    tool.GetInput.side_effect = inputs.get
+    return item, inputs
+
+
+@pytest.mark.parametrize("overlap, second_start", [(True, 72), (False, 96)])
+def test_text_plus_overlays_use_relative_marks_and_leave_photo_items_aligned(
+    overlap, second_start
+):
+    ctx, _, mp, _, timeline = _wire_mock_context()
+    _serve_one_at_a_time(mp, _mock_media(["s0.jpg", "s1.jpg", "s2.jpg"]))
+    proj = _overlap_project()
+    proj.items[0].title = TitleSpec("Top", position="top", show_for_seconds=0.001)
+    proj.items[1] = MediaItem(path=proj.items[1].path, title_text="Center")
+    proj.items[2].title = TitleSpec("Bottom", position="bottom")
+    timeline.GetStartFrame.return_value = 86400
+    top, top_inputs = _text_plus_item(86400, 1)
+    middle, middle_inputs = _text_plus_item(86400 + second_start, second_start)
+    bottom, bottom_inputs = _text_plus_item(86400 + 2 * second_start, 96)
+    timeline.InsertFusionTitleIntoTimeline.side_effect = [top, middle, bottom]
+
+    def insert_track(track_type, options):
+        assert timeline.InsertFusionTitleIntoTimeline.call_count == 3
+        mp.AppendToTimeline.assert_not_called()
+        return True
+
+    timeline.AddTrack.side_effect = insert_track
+    result = tb.TimelineBuilder(proj, context=ctx, overlap=overlap).build()
+
+    assert timeline.SetMarkInOut.call_args_list == [
+        mock_call(0, 0, "video"),
+        mock_call(second_start, 2 * second_start - 1, "video"),
+        mock_call(2 * second_start, 2 * second_start + 95, "video"),
+    ]
+    assert timeline.InsertFusionTitleIntoTimeline.call_args_list == [mock_call("Text+")] * 3
+    assert timeline.AddTrack.call_args_list == [mock_call("video", {"index": 1})] * 2
+    assert result.title_items == [top, middle, bottom]
+    inputs = [top_inputs, middle_inputs, bottom_inputs]
+    assert [(v["StyledText"], v["Center"]) for v in inputs] == [
+        ("Top", {1: 0.5, 2: 0.85}),
+        ("Center", {1: 0.5, 2: 0.5}),
+        ("Bottom", {1: 0.5, 2: 0.15}),
+    ]
+    assert len(result.timeline_items) == len(result.layout.clips) == (5 if overlap else 3)
+    assert result.comps_applied == (2 if overlap else 0)
+    assert result.item_for_index(1) is result.timeline_items[1]
+
+
+def test_unsupported_title_style_fails_before_import():
+    ctx, _, mp, _, _ = _wire_mock_context()
+    proj = _overlap_project(1)
+    proj.items[0].title = TitleSpec("Caption", style="Other preset")
+
+    with pytest.raises(ValueError, match="Other preset"):
+        tb.TimelineBuilder(proj, context=ctx).build()
+    mp.ImportMedia.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["insertion", "duration", "text", "track"])
+def test_failed_title_placement_clears_marks_and_stops_before_photo_appends(failure):
+    ctx, _, mp, _, timeline = _wire_mock_context()
+    _serve_one_at_a_time(mp, _mock_media(["s0.jpg"]))
+    proj = _overlap_project(1)
+    proj.items[0].title = TitleSpec("Caption")
+    item, _ = _text_plus_item(0, 96)
+    if failure == "insertion":
+        item = None
+    elif failure == "duration":
+        item.GetDuration.return_value = 120
+    elif failure == "text":
+        comp = item.LoadFusionCompByName.return_value
+        comp.GetToolList.return_value[1].SetInput.side_effect = None
+    else:
+        item.GetTrackTypeAndIndex.return_value = ["video", 1]
+    timeline.InsertFusionTitleIntoTimeline.return_value = item
+
+    with pytest.raises(RuntimeError, match="(?i)title|Text\\+"):
+        tb.TimelineBuilder(proj, context=ctx).build()
+    timeline.ClearMarkInOut.assert_called_once_with("video")
+    mp.AppendToTimeline.assert_not_called()
 
 
 def test_transitions_are_applied_to_every_touched_clip():

@@ -6,9 +6,10 @@ Two layouts are available:
   adjacent pair overlaps by its transition duration, and every clip gets a
   Fusion comp carrying the transitions on either side of it. This is what
   makes transitions render.
-* **Flat** (``overlap=False``) — the original MVP: one track, hard cuts,
-  built with a single ``CreateTimelineFromClips`` call. Kept because it is
-  a useful A/B baseline when a build misbehaves in Resolve.
+* **Flat** (``overlap=False``) — one photo track, hard cuts. Without titles
+  this uses the original single ``CreateTimelineFromClips`` call.
+
+Both layouts can include independent Text+ overlays on V3.
 
 The arithmetic lives in :mod:`slideshow.layout`, the transition planning in
 :mod:`slideshow.transitions`, and the Fusion graph construction in
@@ -42,6 +43,7 @@ from .project_model import (
     TransitionChoice,
 )
 from .resolve_bridge import ResolveContext
+from .titles import insert_titles, validate_titles
 from .transitions import (
     Framing,
     TransitionPlan,
@@ -400,7 +402,8 @@ class BuildResult:
     :meth:`items_for_index` to get back to ``project.items``.
     ``media_items`` is index-aligned with ``project.items``, and
     ``transition_plans[i]`` is the plan between item ``i`` and ``i + 1``
-    (``None`` for a hard cut).
+    (``None`` for a hard cut). ``title_items`` is aligned with ``layout.titles``
+    and kept separate from the photo segments.
     """
 
     timeline: Any = None
@@ -409,6 +412,7 @@ class BuildResult:
     media_items: List[Any] = field(default_factory=list)
     transition_plans: List[Optional[TransitionPlan]] = field(default_factory=list)
     comps_applied: int = 0
+    title_items: List[Any] = field(default_factory=list)
 
     def items_for_index(self, index: int) -> List[Any]:
         """Every Resolve ``TimelineItem`` for ``project.items[index]``."""
@@ -485,9 +489,9 @@ class TimelineBuilder:
             )
         return BuildResult(timeline=timeline, media_items=media_items)
 
-    # -- overlapping layout ------------------------------------------------ #
+    # -- frame-accurate layout --------------------------------------------- #
 
-    def _build_overlapping(
+    def _build_planned(
         self,
         media_pool: Any,
         media_items: List[Any],
@@ -502,6 +506,7 @@ class TimelineBuilder:
             self.project,
             fps=fps,
             source_frames=source_frames,
+            overlap=self.overlap,
             prefers_outgoing_on_top=_prefers_outgoing_on_top,
             resolve_duration=_resolve_duration,
         )
@@ -513,9 +518,14 @@ class TimelineBuilder:
                 "{0!r}.".format(self.project.name)
             )
         # AppendToTimeline targets the *current* timeline, so make ours current.
-        resolve_project.SetCurrentTimeline(timeline)
-        _ensure_video_tracks(timeline, layout.track_count)
+        if not resolve_project.SetCurrentTimeline(timeline):
+            raise RuntimeError("Could not activate the new slideshow timeline.")
         origin = _timeline_start_frame(timeline)
+        title_items = []
+        if layout.titles:
+            title_items = insert_titles(timeline, layout.titles, origin)
+        else:
+            _ensure_video_tracks(timeline, layout.track_count)
 
         timeline_items: List[Any] = []
         for placed in layout.clips:
@@ -544,9 +554,10 @@ class TimelineBuilder:
             layout=layout,
             timeline_items=timeline_items,
             media_items=media_items,
+            title_items=title_items,
         )
 
-        if self.apply_transitions:
+        if self.overlap and self.apply_transitions:
             self._apply_transitions(result, fps)
         return result
 
@@ -853,6 +864,7 @@ class TimelineBuilder:
         """Import the project's media and create a timeline in Resolve."""
         if not self.project.items:
             raise ValueError("SlideshowProject has no items.")
+        has_titles = validate_titles(self.project.items)
 
         ctx = self.context
         resolve_project = ctx.project
@@ -861,9 +873,9 @@ class TimelineBuilder:
         fps = _timeline_fps(resolve_project)
         media_items = self._import(media_pool)
 
-        if not self.overlap:
+        if not self.overlap and not has_titles:
             return self._build_flat(media_pool, media_items, fps)
-        return self._build_overlapping(media_pool, media_items, fps, resolve_project)
+        return self._build_planned(media_pool, media_items, fps, resolve_project)
 
 
 def build_slideshow(project: SlideshowProject, **kwargs: Any) -> BuildResult:
