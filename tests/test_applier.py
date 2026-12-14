@@ -713,6 +713,8 @@ def test_project_backdrop_is_composited_after_transition_opacity_and_transform()
             frame_height=2160,
             source_width=1536,
             source_height=2048,
+            mode="fill",
+            clip_overhang=True,
             backdrop_kind="solid",
             backdrop_color=(0.1, 0.2, 0.3),
         ),
@@ -720,6 +722,7 @@ def test_project_backdrop_is_composited_after_transition_opacity_and_transform()
 
     built = build_comp_graph(comp, spec)
 
+    assert built["canvas_merge"].connections["Foreground"] == "Crop-out"
     assert built["transform"].connections["Input"] == built["canvas_merge"].Output
     assert built["stable_backdrop_merge"].connections["Foreground"] == built["merge"].Output
     assert (
@@ -971,10 +974,13 @@ def test_page_turn_uses_the_same_frame_sized_canvas_as_2d_segments():
         frame_height=2160,
         source_width=1536,
         source_height=2048,
+        mode="fill",
+        clip_overhang=True,
     )
 
     built = build_comp_graph(comp, spec)
 
+    assert built["canvas_merge"].connections["Foreground"] == "Crop-out"
     assert built["plane"].connections["MaterialInput"] == "Merge-out"
     assert built["renderer"].inputs["UseFrameFormatSettings"] == 0.0
     assert built["renderer"].inputs["Width"] == 3840.0

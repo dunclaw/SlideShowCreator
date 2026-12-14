@@ -1102,6 +1102,7 @@ class TestAddCanvas:
             frame_size=(3840, 2160),
             source_size=(1536, 2048),
             mode=mode,
+            clip_overhang=True,
             backdrop="accumulate",
             backdrop_sources=(
                 (r"D:\photos\one.jpg", 2048, 1536),
@@ -1125,6 +1126,16 @@ class TestAddCanvas:
         )
         assert (first_size["Width"], first_size["Height"]) == landscape
         assert (second_size["Width"], second_size["Height"]) == portrait
+        if mode == "fill":
+            for role, fit in (("crop", "fit"), ("backdrop_crop_1", "backdrop_fit_1")):
+                crop = built[role]
+                crop.ConnectInput.assert_called_once_with("Input", built[fit].Output)
+                values = dict(c.args for c in crop.SetInput.call_args_list)
+                assert values["KeepCentered"] == 1
+                assert (values["XSize"], values["YSize"]) == (3840, 2160)
+            built["photo"].ConnectInput.assert_any_call("Foreground", built["crop"].Output)
+        else:
+            assert "crop" not in built and "backdrop_crop_1" not in built
         # Each photo settles exactly where it was last displayed, so the pile
         # matches the outgoing layer pixel for pixel at the hand-off.
         first = dict(c.args for c in built["backdrop_pose_0"].SetInput.call_args_list)

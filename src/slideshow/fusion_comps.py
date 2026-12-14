@@ -190,7 +190,7 @@ def framed_size(
     cropped by the canvas.
 
     Note this returns the size of the *whole* photo in both modes — the crop
-    in ``fill`` is done by the canvas merge, not by shrinking the image, which
+    in ``fill`` is done on the canvas, not by shrinking the image, which
     is what leaves room for a subject-aware offset later.
     """
     if mode not in FRAMING_MODES:
@@ -884,6 +884,7 @@ def add_canvas(
     frame_size: Tuple[int, int],
     source_size: Tuple[int, int],
     mode: str = "fit",
+    clip_overhang: bool = False,
     backdrop: str = "none",
     color: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     backdrop_sources: Sequence[Tuple[Any, ...]] = (),
@@ -935,6 +936,25 @@ def add_canvas(
 
     built: Dict[str, Any] = {"fit": resize}
 
+    def print_layer(tool: Any, width: int, height: int, index: Optional[int] = None) -> Any:
+        # Merge preserves pixels outside its canvas. A smaller, rotated
+        # Transform can reveal those pixels, but a 3D texture cannot.
+        if not clip_overhang or (width <= frame_w and height <= frame_h):
+            return tool
+        if index is None:
+            name, role = "SlideShowPrintCrop", "crop"
+            location = (position[0] + 1, position[1])
+        else:
+            name, role = "SlideShowBackdropCrop{0}".format(index), "backdrop_crop_{0}".format(index)
+            location = (position[0] - 1, position[1] - 4 - index)
+        crop = find_or_add_tool(comp, "Crop", name, position=location)
+        connect(tool, crop, "Input")
+        crop.SetInput("KeepCentered", 1.0)
+        crop.SetInput("XSize", float(frame_w))
+        crop.SetInput("YSize", float(frame_h))
+        built[role] = crop
+        return crop
+
     canvas = add_background(
         comp,
         (0.0, 0.0, 0.0),
@@ -947,7 +967,7 @@ def add_canvas(
     photo = add_merge(
         comp,
         background=canvas,
-        foreground=resize,
+        foreground=print_layer(resize, fit_w, fit_h),
         name=DEFAULT_CANVAS_MERGE_NAME,
         apply_mode="normal",
         position=(position[0] + 1, position[1] - 1),
@@ -1044,7 +1064,7 @@ def add_canvas(
                 comp,
                 RESIZE_TOOL,
                 "SlideShowBackdropFit{0}".format(index),
-                position=(position[0] - 1, position[1] - 4 - index),
+                position=(position[0] - 2, position[1] - 4 - index),
             )
             settled.SetInput("Width", float(settled_w))
             settled.SetInput("Height", float(settled_h))
@@ -1053,7 +1073,7 @@ def add_canvas(
             settled_layer = add_merge(
                 comp,
                 background=canvas,
-                foreground=settled,
+                foreground=print_layer(settled, settled_w, settled_h, index),
                 name="SlideShowBackdropCanvasMerge{0}".format(index),
                 apply_mode="normal",
                 position=(position[0], position[1] - 4 - index),
