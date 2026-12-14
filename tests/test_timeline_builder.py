@@ -1060,6 +1060,21 @@ class TestSourceSize:
         assert tb._source_size(mpi) is None
 
 
+def test_posed_page_landing_fades_the_old_print_before_the_fitted_body_cut(applied_specs):
+    project = _overlap_project(2, kind="page_turn_roll", frames=12)
+    project.framing = FramingSettings(mode="fill", stacked=True, backdrop="solid")
+    project.target_total_duration_seconds = 4.5
+    result = _build_framed(project)
+
+    outgoing, page, body = [applied_specs[item] for item in result.timeline_items]
+    # The first slide fits to 60 frames. Its corners must be gone on frame 59,
+    # while the arriving page is still on V2, with the solid background intact.
+    assert outgoing.blend == [(55, 1.0), (59, 0.0)]
+    assert not outgoing.framing.backdrop_fades
+    assert page.page_turn.roll[-1] == (11, 0.0)
+    assert body.blend is None
+
+
 def test_throw_lands_on_the_same_print_in_the_body_page_turn_and_pile(applied_specs):
     project = _overlap_project(4, kind="throw", frames=12)
     project.framing = FramingSettings(mode="fill", stacked=True, backdrop="accumulate")
@@ -1082,6 +1097,7 @@ def test_throw_lands_on_the_same_print_in_the_body_page_turn_and_pile(applied_sp
 
     assert page.page_turn and peel.page_turn
     assert page.page_turn.roll[-1] == (11, 0.0)
+    assert body.blend is None  # Accumulate keeps this print beneath the landing page.
     assert all(s.framing.clip_overhang for s in (thrown, body, page, flat, peel, last))
     for name in ("center", "size", "angle"):
         expected = getattr(flat.transform, name)

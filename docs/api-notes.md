@@ -651,7 +651,10 @@ readbacks.
 
 At a peel, a newly exposed print may extend beyond the edges of the still-flat
 page above it. Fade in that lower photo as the page starts lifting, keeping
-the pile underneath opaque.
+the pile underneath opaque. Conversely, when a posed page lands, fade out
+the old lower photo by the last visible overlap frame so its exposed corners
+do not vanish at the body cut. Skip that fade for Accumulate: the old print
+stays visible in the pile.
 
 ## `Loader` works inside Resolve and reports source dimensions
 

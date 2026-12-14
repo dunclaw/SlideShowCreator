@@ -702,12 +702,24 @@ class TimelineBuilder:
         poses = _resting_poses(project, plans, frame_size)
         clip_overhang = framing.mode == "fill" and any(poses)
         for index, plan in enumerate(plans):
-            if plan and plan.outgoing.page_turn and poses[index] and plan.incoming.is_empty():
+            if plan is None:
+                continue
+            last = plan.duration_frames - 1
+            fade = max(1, round(last / 3))
+            if plan.outgoing.page_turn and poses[index] and plan.incoming.is_empty():
                 # A tilted page cannot hide every corner of the next print.
                 # Reveal it over the existing pile as the page begins to lift.
-                reveal = max(1, round((plan.duration_frames - 1) / 3))
                 plans[index] = replace(
-                    plan, incoming=replace(plan.incoming, blend=[(0, 0.0), (reveal, 1.0)])
+                    plan, incoming=replace(plan.incoming, blend=[(0, 0.0), (fade, 1.0)])
+                )
+            elif (
+                plan.incoming.page_turn and poses[index + 1] and plan.outgoing.is_empty()
+                and framing.backdrop != "accumulate" and last > 0
+            ):
+                # On landing, exposed corners of the old print must disappear
+                # before V2 cuts to the body, unless the pile keeps that print.
+                plans[index] = replace(
+                    plan, outgoing=replace(plan.outgoing, blend=[(last - fade, 1.0), (last, 0.0)])
                 )
         result.transition_plans = plans
         pile = deque(maxlen=ACCUMULATE_MAX_DEPTH)
