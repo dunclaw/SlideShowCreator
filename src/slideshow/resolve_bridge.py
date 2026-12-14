@@ -175,8 +175,11 @@ def get_resolve() -> Any:
 class ResolveContext:
     """Lazy-resolved handles to the objects every feature module needs."""
 
-    def __init__(self, resolve: Optional[Any] = None) -> None:
+    def __init__(
+        self, resolve: Optional[Any] = None, *, expected_project_id: Optional[str] = None
+    ) -> None:
         self._resolve = resolve
+        self._expected_project_id = expected_project_id
 
     @property
     def resolve(self) -> Any:
@@ -197,6 +200,8 @@ class ResolveContext:
         proj = self.project_manager.GetCurrentProject()
         if proj is None:
             raise RuntimeError("No project is open in DaVinci Resolve.")
+        if self._expected_project_id is not None and proj.GetUniqueId() != self._expected_project_id:
+            raise RuntimeError("The open Resolve project changed. Check the project and try again.")
         return proj
 
     @property

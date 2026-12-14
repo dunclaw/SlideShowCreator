@@ -28,22 +28,24 @@ def atomic_output(path: Path):
 class Soundtrack:
     """Identify sidecars by content, so earlier timelines keep their own media."""
 
-    def __init__(self, settings: AudioSettings):
+    def __init__(self, settings: AudioSettings, *, cache_directory: Path | None = None):
         self.source = Path(settings.soundtrack_path).expanduser().resolve()
         if not self.source.is_file():
             raise ValueError("Soundtrack not found: {0}".format(self.source))
-        self.cache = (
-            Path(settings.analysis_cache_path).expanduser().resolve()
-            if settings.analysis_cache_path else Path(str(self.source) + ".beatcache.json")
-        )
-        if self.cache == self.source:
-            raise ValueError("Choose a beat cache path different from the soundtrack.")
         digest = hashlib.sha256()
         with self.source.open("rb") as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(block)
         self.sha256 = digest.hexdigest()
         self._stem = "soundtrack.ssc-" + self.sha256[:24]
+        if settings.analysis_cache_path:
+            self.cache = Path(settings.analysis_cache_path).expanduser().resolve()
+        elif cache_directory is not None:
+            self.cache = cache_directory / (self._stem + ".beatcache.json")
+        else:
+            self.cache = Path(str(self.source) + ".beatcache.json")
+        if self.cache == self.source:
+            raise ValueError("Choose a beat cache path different from the soundtrack.")
         self.pcm = self.cache.parent / (self._stem + ".wav")
         try:
             with wave.open(str(self.source), "rb") as audio:

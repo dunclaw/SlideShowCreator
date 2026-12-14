@@ -8,6 +8,7 @@ import uuid
 
 from .folder_project import project_from_folder
 from .resolve_bridge import ResolveContext
+from .resolve_music import MusicControls, music_group
 from .timeline_builder import build_slideshow
 from .transitions import registered_kinds
 
@@ -32,7 +33,7 @@ class SlideshowDialog:
             {
                 "ID": "SlideShowCreator",
                 "WindowTitle": "SlideShowCreator",
-                "Geometry": [200, 200, 640, 360],
+                "Geometry": [200, 200, 740, 460],
             },
             ui.VGroup([
                 ui.HGroup([
@@ -62,6 +63,7 @@ class SlideshowDialog:
                     "WordWrap": True,
                     "Weight": 0,
                 }),
+                music_group(ui),
                 ui.TextEdit({"ID": "Status", "ReadOnly": True, "PlainText": "Ready."}),
                 ui.HGroup([
                     ui.Button({"ID": "Build", "Text": "Create timeline"}),
@@ -76,12 +78,17 @@ class SlideshowDialog:
             ["Auto (mix)", "None (hard cuts)"] + list(registered_kinds())
         )
         self.items["Transition"].CurrentIndex = self.transition_kinds.index("dissolve")
+        self.music = MusicControls(
+            self.window, self.items, context, project_directory().parent / "music"
+        )
+        self.building = False
         self.window.On.SlideShowCreator.Close = self.close
         self.window.On.Close.Clicked = self.close
         self.window.On.Browse.Clicked = self.browse
         self.window.On.Build.Clicked = self.build
 
     def close(self, event):
+        self.music.close()
         self.dispatcher.ExitLoop()
 
     def browse(self, event):
@@ -94,10 +101,8 @@ class SlideshowDialog:
             self.items["Status"].PlainText = "Could not open folder picker: {0}".format(exc)
 
     def build(self, event):
-        for key in ("Build", "Browse", "Close"):
-            self.items[key].Enabled = False
-        started_build = False
-        saved_path = None
+        if self.building or self.music.pending or self.music.closed:
+            return
         try:
             project = project_from_folder(
                 self.items["Folder"].Text,
@@ -106,15 +111,29 @@ class SlideshowDialog:
                 self.items["Name"].Text,
                 stacked=self.items["Stacked"].Checked,
             )
-            # Resolve may have changed projects while this dialog was open.
-            resolve_project = self.context.project
+            if self.items["MusicFile"].Text:
+                self.music.prepare(project, self._create)
+            else:
+                self._create(project, self.context)
+        except Exception as exc:
+            traceback.print_exc()
+            self.items["Status"].PlainText = "Could not create timeline: {0}".format(exc)
+
+    def _create(self, project, context, **options):
+        self.building = True
+        for key in ("Build", "Browse", "Close"):
+            self.items[key].Enabled = False
+        started_build = False
+        saved_path = None
+        try:
+            resolve_project = context.project
             path = project_directory() / uuid.uuid4().hex / "project.json"
             path.parent.mkdir(parents=True)
             project.save_to_file(str(path))
             saved_path = path
             self.items["Status"].PlainText = "Building {0} slides...".format(len(project.items))
             started_build = True
-            result = build_slideshow(project, context=ResolveContext(self.context.resolve))
+            result = build_slideshow(project, context=context, **options)
             self.items["Status"].PlainText = (
                 "Created timeline {0!r} in project {1!r} from {2} images.\n"
                 "Build record: {3}".format(
@@ -130,6 +149,7 @@ class SlideshowDialog:
                 message += "\nBuild record: {0}".format(saved_path)
             self.items["Status"].PlainText = message
         finally:
+            self.building = False
             for key in ("Build", "Browse", "Close"):
                 self.items[key].Enabled = True
 
@@ -138,6 +158,7 @@ class SlideshowDialog:
         try:
             self.dispatcher.RunLoop()
         finally:
+            self.music.close()
             self.window.Hide()
 
 

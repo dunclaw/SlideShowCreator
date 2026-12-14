@@ -3,13 +3,16 @@
 import json
 from pathlib import Path
 import runpy
+from threading import Event, current_thread, main_thread
 from types import SimpleNamespace
+import wave
 
 import pytest
 
-from slideshow import resolve_ui
+from slideshow import audio_analysis, resolve_ui
 from slideshow.folder_project import gather_images, project_from_folder
 from slideshow.project_model import SlideshowProject
+from slideshow.soundtrack import Soundtrack
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,10 +82,15 @@ class FakeCombo(SimpleNamespace):
 class FakeDispatcher:
     def __init__(self):
         self.items = {}
+        self.events = []
         self.exited = False
         self.visible = False
 
     def AddWindow(self, attributes, layout):
+        def queue(key, name, event):
+            assert current_thread() is main_thread()
+            self.events.append((getattr(getattr(self.window.On, key), name), event))
+
         def collect(node):
             kind, value = node
             if isinstance(value, list):
@@ -93,18 +101,24 @@ class FakeDispatcher:
                 if kind == "LineEdit" and not hasattr(item, "Text"):
                     item.Text = ""
                 item.Enabled = True
+                item.QueueEvent = lambda name, event: queue(value["ID"], name, event)
                 self.items[value["ID"]] = item
         collect(layout)
         self.window = SimpleNamespace(
             On=SimpleNamespace(**{
                 key: SimpleNamespace()
-                for key in ("SlideShowCreator", "Close", "Browse", "Build")
+                for key in ("SlideShowCreator", *self.items)
             }),
             GetItems=lambda: self.items,
             Show=lambda: setattr(self, "visible", True),
             Hide=lambda: setattr(self, "visible", False),
         )
         return self.window
+
+    def deliver_events(self):
+        while self.events:
+            handler, event = self.events.pop(0)
+            handler(event)
 
     def ExitLoop(self):
         self.exited = True
@@ -117,15 +131,19 @@ class FakeDispatcher:
 @pytest.fixture
 def dialog(images, monkeypatch, tmp_path):
     context = SimpleNamespace(
-        resolve=object(),
-        project=SimpleNamespace(GetName=lambda: "Open project"),
+        project=SimpleNamespace(
+            GetName=lambda: "Open project", GetUniqueId=lambda: "original", GetSetting=lambda key: "24"
+        ),
         fusion=SimpleNamespace(RequestDir=lambda initial: str(images)),
     )
+    manager = SimpleNamespace(GetCurrentProject=lambda: context.project)
+    context.resolve = SimpleNamespace(GetProjectManager=lambda: manager)
     monkeypatch.setattr(resolve_ui, "project_directory", lambda: tmp_path / "records")
     dispatcher = FakeDispatcher()
     dialog = resolve_ui.SlideshowDialog(context, FakeUI(), dispatcher)
     dialog.browse({})
-    return dialog
+    yield dialog
+    dialog.music.close()
 
 
 def test_build_saves_json_before_using_existing_builder(dialog, monkeypatch, tmp_path):
@@ -199,6 +217,171 @@ def test_close_exits_and_hides_window(dialog):
     dialog.run()
     assert dialog.dispatcher.exited
     assert not dialog.dispatcher.visible
+
+
+@pytest.fixture
+def music(dialog, tmp_path):
+    song = tmp_path / "a song.wav"
+    with wave.open(str(song), "wb") as output:
+        output.setparams((1, 2, 8000, 0, "NONE", ""))
+        output.writeframes(b"\x10\x01" * 20000)
+    dialog.context.fusion.RequestFile = lambda: str(song)
+    dialog.window.On.MusicBrowse.Clicked({})
+    dialog.dispatcher.deliver_events()
+    assert "2.50 s" in dialog.items["MusicInfo"].Text
+    return song
+
+
+def test_music_fades_off_thread_and_fit_and_clear_need_no_analysis(
+    dialog, music, monkeypatch, tmp_path
+):
+    def unexpected(track):
+        pytest.fail("Playback and fitting do not need beat detection")
+
+    playback = Soundtrack.playback_path
+
+    def render(track, seconds):
+        assert current_thread() is not main_thread()
+        return playback(track, seconds)
+
+    monkeypatch.setattr(audio_analysis, "_analyze", unexpected)
+    monkeypatch.setattr(Soundtrack, "playback_path", render)
+    builds = []
+
+    def build(project, context, prepared_soundtrack=None):
+        assert current_thread() is main_thread()
+        assert context.project is dialog.context.project
+        records = list((tmp_path / "records").glob("*/project.json"))
+        assert any(SlideshowProject.load_from_file(p) == project for p in records)
+        builds.append((project, prepared_soundtrack))
+        return SimpleNamespace(timeline=SimpleNamespace(GetName=lambda: project.name))
+
+    monkeypatch.setattr(resolve_ui, "build_slideshow", build)
+    dialog.context.fusion.RequestFile = lambda: None
+    dialog.window.On.MusicBrowse.Clicked({})
+    dialog.items["Transition"].CurrentIndex = dialog.transition_kinds.index("none")
+    dialog.items["Seconds"].Text = "0.5"
+    dialog.items["MusicTolerance"].Text = "ignored while off"
+    dialog.build({})
+    dialog.build({})
+    assert not builds and not dialog.items["Build"].Enabled
+    dialog.dispatcher.deliver_events()
+    [(project, prepared)] = builds
+    assert not project.audio.beat_sync_enabled and project.target_total_duration_seconds is None
+    assert prepared.path.parent == tmp_path / "music"
+    with wave.open(str(prepared.path), "rb") as trimmed:
+        assert trimmed.getnframes() == 8000
+
+    dialog.items["MusicFit"].Checked = True
+    dialog.build({})
+    dialog.dispatcher.deliver_events()
+    project, prepared = builds[1]
+    assert project.target_total_duration_seconds == 2.5
+    assert prepared.path == music
+    assert not list(tmp_path.rglob("*.beatcache.json"))
+    dialog.window.On.MusicClear.Clicked({})
+    dialog.build({})
+    project, prepared = builds[2]
+    assert project.audio is prepared is None and project.target_total_duration_seconds is None
+    assert not dialog.dispatcher.events
+
+
+def test_music_sync_reuses_analysis_for_all_streams(dialog, music, tmp_path, monkeypatch):
+    analysis = audio_analysis.AudioAnalysis(2.5, 120, [0.5, 1], [1], [])
+    analyzed = []
+    builds = []
+
+    def analyze(track):
+        assert current_thread() is not main_thread()
+        analyzed.append(track.source)
+        return analysis
+
+    def build(project, context, prepared_soundtrack):
+        builds.append((project.audio, prepared_soundtrack.hits))
+        return SimpleNamespace(timeline=SimpleNamespace(GetName=lambda: project.name))
+
+    monkeypatch.setattr(audio_analysis, "_analyze", analyze)
+    monkeypatch.setattr(resolve_ui, "build_slideshow", build)
+    dialog.items["MusicFit"].Checked = True
+    dialog.items["MusicTolerance"].Text = "0.4"
+    for index, stream in enumerate(("beat", "downbeat", "onset"), start=1):
+        dialog.items["MusicSync"].CurrentIndex = index
+        dialog.window.On.MusicSync.CurrentIndexChanged({})
+        assert dialog.items["MusicTolerance"].Enabled
+        dialog.build({})
+        dialog.dispatcher.deliver_events()
+        audio, hits = builds[index - 1]
+        assert audio.beat_sync_enabled and audio.snap_to == stream
+        assert audio.tolerance_seconds == 0.4 and hits == analysis.hits(stream)
+        assert "120.0 BPM" in dialog.items["MusicInfo"].Text
+        assert Path(audio.analysis_cache_path).parent == tmp_path / "music"
+    assert "No onsets" in dialog.items["MusicInfo"].Text
+    assert analyzed == [music]
+    assert len(list(tmp_path.rglob("*.beatcache.json"))) == 1
+
+
+def test_music_input_errors_do_not_start_a_build(dialog, music, tmp_path, monkeypatch):
+    dialog.items["MusicSync"].CurrentIndex = 1
+    for invalid in ("", "nan", "inf", "-0.1"):
+        dialog.items["MusicTolerance"].Text = invalid
+        dialog.build({})
+        assert "Max shift" in dialog.items["Status"].PlainText
+        assert not dialog.music.pending
+    project = project_from_folder(tmp_path, 4, "none", "Manual length")
+    project.target_total_duration_seconds = 12
+    monkeypatch.setattr(resolve_ui, "project_from_folder", lambda *a, **kw: project)
+    dialog.items["MusicFit"].Checked = True
+    dialog.build({})
+    assert "Clear the total length" in dialog.items["Status"].PlainText
+    assert project.target_total_duration_seconds == 12
+    dialog.items["MusicFit"].Checked = False
+    project.target_total_duration_seconds = 0.01
+    dialog.items["MusicTolerance"].Text = "0.25"
+    monkeypatch.setattr(audio_analysis, "_analyze", lambda track: pytest.fail("Impossible target"))
+    dialog.build({})
+    dialog.dispatcher.deliver_events()
+    assert "Cannot fit target duration" in dialog.items["Status"].PlainText
+    dialog.items["MusicSync"].CurrentIndex = 0
+    music.unlink()
+    dialog.build({})
+    dialog.dispatcher.deliver_events()
+    assert "Soundtrack not found" in dialog.items["Status"].PlainText
+    assert not (tmp_path / "records").exists()
+    assert dialog.items["Build"].Enabled and dialog.items["MusicClear"].Enabled
+
+
+@pytest.mark.parametrize("close", [False, True])
+def test_music_completion_after_close_or_project_switch_is_discarded(
+    dialog, music, tmp_path, monkeypatch, close
+):
+    started, release = Event(), Event()
+
+    def analyze(track):
+        started.set()
+        assert release.wait(3)
+        return audio_analysis.AudioAnalysis(2.5, 120, [1], [], [])
+
+    monkeypatch.setattr(audio_analysis, "_analyze", analyze)
+    dialog.items["MusicSync"].CurrentIndex = 1
+    dialog.build({})
+    job = dialog.music.pending
+    try:
+        assert started.wait(3)
+        assert dialog.items["Close"].Enabled
+        if close:
+            dialog.window.On.SlideShowCreator.Close({})
+        else:
+            dialog.context.project.GetUniqueId = lambda: "same name, different project"
+    finally:
+        release.set()
+    job.result(timeout=3)
+    dialog.dispatcher.deliver_events()
+    assert not (tmp_path / "records").exists()
+    if close:
+        assert dialog.dispatcher.exited
+    else:
+        assert "project changed" in dialog.items["Status"].PlainText
+        assert dialog.items["Build"].Enabled
 
 
 def load_launcher(tmp_path):
