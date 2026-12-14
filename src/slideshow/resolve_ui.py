@@ -8,8 +8,8 @@ import uuid
 
 from .folder_project import project_from_folder
 from .resolve_bridge import ResolveContext
+from .resolve_look import LookControls
 from .timeline_builder import build_slideshow
-from .transitions import registered_kinds
 
 
 def project_directory():
@@ -27,7 +27,8 @@ class SlideshowDialog:
     def __init__(self, context, ui, dispatcher):
         self.context = context
         self.dispatcher = dispatcher
-        self.transition_kinds = ["auto", "none"] + list(registered_kinds())
+        self.look = LookControls(ui)
+        self.transition_kinds = self.look.transition_kinds
         self.window = dispatcher.AddWindow(
             {
                 "ID": "SlideShowCreator",
@@ -43,15 +44,8 @@ class SlideshowDialog:
                 ui.HGroup([
                     ui.Label({"Text": "Seconds per slide", "Weight": 0}),
                     ui.LineEdit({"ID": "Seconds", "Text": "4"}),
-                    ui.Label({"Text": "Transition", "Weight": 0}),
-                    ui.ComboBox({"ID": "Transition"}),
                 ]),
-                ui.CheckBox({
-                    "ID": "Stacked",
-                    "Text": "Stack photos (tilt each print and keep earlier photos underneath)",
-                    "Checked": False,
-                    "Weight": 0,
-                }),
+                self.look.group,
                 ui.HGroup([
                     ui.Label({"Text": "Timeline name", "Weight": 0}),
                     ui.LineEdit({"ID": "Name", "Text": "Slideshow"}),
@@ -72,10 +66,7 @@ class SlideshowDialog:
         if self.window is None:
             raise RuntimeError("Resolve UI Manager could not create the SlideShowCreator dialog.")
         self.items = self.window.GetItems()
-        self.items["Transition"].AddItems(
-            ["Auto (mix)", "None (hard cuts)"] + list(registered_kinds())
-        )
-        self.items["Transition"].CurrentIndex = self.transition_kinds.index("dissolve")
+        self.look.setup(self.window, self.items)
         self.window.On.SlideShowCreator.Close = self.close
         self.window.On.Close.Clicked = self.close
         self.window.On.Browse.Clicked = self.browse
@@ -102,10 +93,10 @@ class SlideshowDialog:
             project = project_from_folder(
                 self.items["Folder"].Text,
                 self.items["Seconds"].Text,
-                self.transition_kinds[self.items["Transition"].CurrentIndex],
+                self.look.transition_kind,
                 self.items["Name"].Text,
-                stacked=self.items["Stacked"].Checked,
             )
+            self.look.apply(project)
             # Resolve may have changed projects while this dialog was open.
             resolve_project = self.context.project
             path = project_directory() / uuid.uuid4().hex / "project.json"
