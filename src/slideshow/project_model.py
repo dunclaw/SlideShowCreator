@@ -187,10 +187,10 @@ class TitleSpec:
 
     * ``text``: the text to display.
     * ``position``: ``"top"`` / ``"center"`` / ``"bottom"``.
-    * ``style``: name of the Fusion title template to use. ``"Text+"`` is
-      the safe Resolve baseline; future versions may offer presets.
-    * ``show_for_seconds``: how long to display the title. ``None`` = the
-      entire clip duration.
+    * ``style``: Fusion title template. The builder supports ``"Text+"``.
+    * ``show_for_seconds``: display time from the first frame of the slide.
+      ``None`` means the full slide. A new title replaces the previous one
+      if their slides overlap. Blank text produces no overlay.
     """
 
     text: str
@@ -205,9 +205,11 @@ class TitleSpec:
                     sorted(TITLE_POSITIONS), self.position
                 )
             )
-        if self.show_for_seconds is not None and self.show_for_seconds <= 0:
+        if self.show_for_seconds is not None and (
+            not math.isfinite(self.show_for_seconds) or self.show_for_seconds <= 0
+        ):
             raise ValueError(
-                "TitleSpec.show_for_seconds must be positive, got {0}".format(
+                "TitleSpec.show_for_seconds must be positive and finite, got {0}".format(
                     self.show_for_seconds
                 )
             )

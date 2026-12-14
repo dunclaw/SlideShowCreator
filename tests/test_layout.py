@@ -26,7 +26,7 @@ from slideshow.layout import (
     plan_layout,
     seconds_to_frames,
 )
-from slideshow.project_model import MediaItem, SlideshowProject, TransitionChoice
+from slideshow.project_model import MediaItem, SlideshowProject, TitleSpec, TransitionChoice
 
 
 def _project(count=3, *, duration=4.0, transition="dissolve", frames=24):
@@ -372,6 +372,27 @@ def test_source_frames_length_mismatch_raises():
         plan_layout(_project(3), source_frames=[10, 10])
 
 
+def test_titles_follow_clamped_slides_without_changing_photo_timing():
+    project = _project(4, duration=2, frames=12)
+    sources = [None, 14, None, 30]
+    photos = plan_layout(project, fps=25, source_frames=sources)
+    project.items[0].title = TitleSpec("First")
+    project.items[1].title = TitleSpec("Short source", show_for_seconds=8)
+    project.items[2].title = TitleSpec("   ")
+    project.items[3].title = TitleSpec("Last", show_for_seconds=0.1)
+
+    layout = plan_layout(project, fps=25, source_frames=sources)
+
+    assert layout.clips == photos.clips
+    assert layout.transitions == photos.transitions
+    assert layout.track_count == 3
+    # The 14-frame source clamps the adjacent overlaps to 7 and 6. The
+    # incoming title takes over at 43; the blank title does not interrupt it.
+    assert [(t.index, t.record_frame, t.length_frames) for t in layout.titles] == [
+        (0, 0, 43), (1, 43, 14), (3, 89, 3)
+    ]
+
+
 # --------------------------------------------------------------------------- #
 # clipInfo emission
 # --------------------------------------------------------------------------- #
@@ -520,8 +541,10 @@ def test_total_length_does_not_depend_on_which_side_is_lifted():
 
 
 def test_a_slide_can_be_split_at_both_ends():
+    project = _outgoing_project(["dissolve", "page_turn_away"])
+    project.items[1].title = TitleSpec("One continuous title")
     layout = plan_layout(
-        _outgoing_project(["dissolve", "page_turn_away"]),
+        project,
         fps=24.0,
         prefers_outgoing_on_top=_by_kind("page_turn_away"),
     )
@@ -540,6 +563,9 @@ def test_a_slide_can_be_split_at_both_ends():
     # keeps no lead of its own — both went to the lifted segments.
     assert body.length_frames == 48 - 12 - 12
     assert (body.lead_in_frames, body.lead_out_frames) == (0, 0)
+    (title,) = layout.titles
+    assert title.record_frame == head.record_frame
+    assert title.record_frame + title.length_frames == tail.record_end_frame
 
 
 def test_a_body_between_two_lifted_neighbours_carries_both_leads():

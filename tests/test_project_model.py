@@ -137,11 +137,10 @@ class TestTitleSpec:
         with pytest.raises(ValueError, match="position must be one of"):
             TitleSpec(text="x", position="diagonal")
 
-    def test_rejects_non_positive_duration(self):
+    @pytest.mark.parametrize("seconds", [0, -2, float("inf"), float("nan")])
+    def test_rejects_invalid_duration(self, seconds):
         with pytest.raises(ValueError, match="show_for_seconds must be positive"):
-            TitleSpec(text="x", show_for_seconds=0)
-        with pytest.raises(ValueError, match="show_for_seconds must be positive"):
-            TitleSpec(text="x", show_for_seconds=-2)
+            TitleSpec(text="x", show_for_seconds=seconds)
 
     def test_round_trip(self):
         t = TitleSpec(text="Beach Day", position="bottom",

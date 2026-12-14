@@ -175,6 +175,26 @@ Two consequences worth remembering:
 `segments_for_index(i)` / `clip_for_index(i)`, and `BuildResult.items_for_index(i)`
 / `item_for_index(i)`, to get back to `project.items`.
 
+### Editable Text+ overlays on V3
+
+On Resolve Studio 21, `Timeline.InsertFusionTitleIntoTimeline("Text+")`
+uses V1 on a new timeline. Locking V1 and V2 did not redirect it to V3:
+insertion returned `None`. Instead, insert every title **before** appending
+photos, then call `Timeline.AddTrack("video", {"index": 1})` twice. This
+moves the populated track to V3 and leaves V1/V2 clear for photo placement.
+
+`Timeline.SetMarkInOut(start, start + length - 1, "video")` sets both the
+start and duration for the insertion, including single frames and gaps.
+These marks are **relative** to the timeline start, unlike `recordFrame`
+and `TimelineItem.GetStart()`, which are absolute. Clear the timeline marks
+after insertion. No media pool source is needed for a title.
+
+Load the title's active comp and get its `TextPlus` tool. `SetInput` returns
+`None` even on success. Read back `StyledText`, `Size` and `Center` to check
+the edit. `Center` takes `[x, y]` and reads back as a 1-based table. With
+`Size` 0.06, centered text at Y 0.85, 0.50 and 0.15 rendered near the top,
+middle and bottom respectively in exported UHD frames.
+
 ### Importing stills: one path per `ImportMedia` call
 
 `MediaPool.ImportMedia()` auto-detects image sequences. Given several

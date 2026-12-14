@@ -2,7 +2,7 @@
 
 A DaVinci Resolve slideshow creator with a native UI Manager dialog launched
 from Resolve's Scripts menu. Inspired by Windows Movie Maker, with rich
-Fusion-driven transitions. Soundtrack analysis, beat sync, and titles are planned.
+Fusion-driven transitions. Soundtrack analysis and beat sync are planned.
 
 ## Goals
 
@@ -19,8 +19,8 @@ animated transitions between every slide.
 - `slideshow.project_model` — the slideshow as data (24 transition kinds,
   motions, titles, audio settings, JSON persistence).
 - `slideshow.auto_mix` — seeded transition and motion choices made before layout.
-- `slideshow.layout` — pure placement maths: alternating V1/V2 tracks,
-  record frames, clamped overlaps.
+- `slideshow.layout` — pure placement maths: V1/V2 photo tracks, optional V3
+  titles, record frames, clamped overlaps.
 - `slideshow.transitions` — plans each transition, then merges the two
   plans that meet on a clip and builds its Fusion node graph.
 - `slideshow.timeline_builder` — the Resolve plumbing that joins them.
@@ -99,7 +99,31 @@ run `py -3.14 scripts\live_check.py integration`. Other `live_check.py`
 subcommands investigate Fusion behavior and may edit compositions or add them
 to clips; run those only on a disposable timeline.
 
-Still to come: bulk duration fitting, titles, and soundtrack analysis / beat sync.
+Still to come: bulk duration fitting and soundtrack analysis / beat sync.
+
+### Per-slide titles
+
+Attach a `TitleSpec` in Python or set the equivalent `title` object on a media
+item in project JSON. The folder dialog does not edit titles.
+
+```python
+from slideshow.project_model import SlideshowProject, TitleSpec
+from slideshow.timeline_builder import build_slideshow
+
+project = SlideshowProject.load_from_file("project.json")
+project.name = "Arrival slideshow"
+project.items[0].title = TitleSpec("Arrival", position="bottom", show_for_seconds=2)
+result = build_slideshow(project)
+```
+
+Each nonblank title becomes one editable **Text+** clip on V3. It starts on
+the slide's first frame, including any incoming transition. Omit
+`show_for_seconds` for the full slide. A title ends no later than the slide's
+last frame or just before the next title starts. Titles cut independently of
+photo transitions and never extend the slideshow. Positions are `top`,
+`center` (default), and `bottom`; use short captions that fit the frame.
+Only the `Text+` style is supported. Standalone title cards are not part of
+the project format.
 
 ## Target environment
 
