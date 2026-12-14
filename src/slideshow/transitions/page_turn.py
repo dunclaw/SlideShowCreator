@@ -1,9 +1,8 @@
-"""Page turns — 3D rotations about a vertical edge, like turning a page.
+"""Page turns — 3D rotations about an edge of a photograph.
 
-Two transitions live here. Both are genuine 3D rotations, not the in-plane
-spin :mod:`flip` does: the image becomes a texture on a ``Shape3D`` plane,
-hinged on one vertical edge, and rotates about the Y axis until it lies flat
-and fills the frame exactly. See
+Unlike the in-plane spin :mod:`flip` does, the image becomes a texture on a
+``Shape3D`` plane. A book page hinges on a vertical edge and rotates about Y;
+a flip chart hinges on a horizontal edge and rotates about X. See
 :func:`slideshow.fusion_comps.build_page_turn_graph` for the node graph and
 the camera fit that makes "flat" mean "pixel-identical to the untouched
 photo".
@@ -36,14 +35,14 @@ sign flips with the hinge: see :meth:`PageTurn.plan`. A left-hinged page given
 the same raw angle as a right-hinged one would sink into the screen instead of
 lifting off it.
 
-The sweep starts a little past 90° so the page begins fractionally behind
-edge-on. With back-face culling on it is invisible until it crosses 90°,
-which hides the pop-in and costs only a frame or two.
+The graph scales the sweep to the camera's visible entry angle. Additional
+movement peaks mid-turn, leaving that entry and the cut to the body untouched.
 
 ``params``
 ----------
 
-* ``hinge`` — ``"right"`` or ``"left"``; defaults per transition.
+* ``hinge`` — ``"right"`` or ``"left"`` (``"top"`` or ``"bottom"`` for
+  ``flip_chart``); defaults per transition.
 * ``angle`` — start angle in degrees (default :data:`PAGE_START_ANGLE`).
 * ``focal_length`` — camera focal length in mm. Shorter exaggerates the
   fold. Default :data:`slideshow.fusion_comps.DEFAULT_PAGE_FOCAL_LENGTH`.
@@ -55,15 +54,13 @@ from typing import Any, ClassVar, Dict, List, Optional
 
 from ..fusion_comps import (
     DEFAULT_PAGE_FOCAL_LENGTH,
-    PAGE_HINGES,
     PageTurnAnimation,
     ScalarKeyframe,
 )
 from .base import ClipPlan, Transition, TransitionPlan, register
 
 
-#: Angle, in degrees, the page starts at. Slightly past edge-on so the page
-#: is still hidden by back-face culling on the first frame.
+#: Nominal start angle, scaled to the visible arc when the camera is fitted.
 PAGE_START_ANGLE = 100.0
 
 #: Fractions of the overlap mapped to fractions of the start angle. Front
@@ -118,6 +115,8 @@ class PageTurn(Transition):
     #: the right brings the incoming page in from the right, like the page
     #: you are turning *to* dropping into place.
     DEFAULT_HINGE: ClassVar[str] = "right"
+    HINGES = ("right", "left")
+    SLIDE_X = SLIDE_Y = ZOOM = ROLL = BEND = 0.0
 
     #: A physical page turn has a natural pace — too fast and the fold never
     #: reads, too slow and it stops looking like a hand turning a page. It
@@ -136,7 +135,7 @@ class PageTurn(Transition):
         params = params or {}
 
         hinge = str(params.get("hinge", self.DEFAULT_HINGE)).lower()
-        if hinge not in PAGE_HINGES:
+        if hinge not in self.HINGES:
             hinge = self.DEFAULT_HINGE
         try:
             start_angle = float(params.get("angle", PAGE_START_ANGLE))
@@ -151,22 +150,28 @@ class PageTurn(Transition):
         if focal_length <= 0:
             focal_length = DEFAULT_PAGE_FOCAL_LENGTH
 
-        # Rotating about Y sends a point at pivot-relative ``x`` to
-        # ``z' = -x·sin(angle)``, and the camera is at +Z. A right hinge puts
-        # the free edge at negative x, so a positive angle lifts it toward the
-        # camera; a left hinge puts it at positive x, where the same angle
-        # would push it *into* the screen instead. Mirroring the sign with the
-        # hinge keeps "positive tips the free edge toward the camera" true for
-        # both, so the two directions are mirror images and not two different
-        # motions.
-        if hinge == "left":
-            start_angle = -start_angle
+        # +Z faces the camera. Y rotation gives z' = -x sin(a), whereas
+        # X rotation gives z' = y sin(a), so left and top need a negative turn.
+        sign = -1.0 if hinge in ("left", "top") else 1.0
+        angle = page_angle_keys(duration_frames, sign * start_angle)
+
+        def accent(peak: float) -> Optional[List[ScalarKeyframe]]:
+            if not peak or duration_frames < 3:
+                return None
+            last = duration_frames - 1
+            # Sample a parabolic arc at the same distinct frames as the hinge.
+            return [(f, peak * 4 * f * (last - f) / (last * last)) for f, _ in angle]
 
         incoming = ClipPlan(
             page_turn=PageTurnAnimation(
-                angle=page_angle_keys(duration_frames, start_angle),
+                angle=angle,
                 hinge=hinge,
                 focal_length=focal_length,
+                translate_x=accent(sign * self.SLIDE_X),
+                translate_y=accent(self.SLIDE_Y),
+                translate_z=accent(self.ZOOM),
+                roll=accent(sign * self.ROLL),
+                bend=accent(self.BEND),
             )
         )
         # The outgoing photo just sits there and gets covered up, exactly as
@@ -202,10 +207,52 @@ class PageTurnAway(PageTurn):
     DEFAULT_HINGE = "left"
 
 
+@register("page_turn_slide")
+class PageTurnSlide(PageTurn):
+    """Slide diagonally across the frame while turning."""
+
+    SLIDE_X = -0.12
+    SLIDE_Y = 0.16
+
+
+@register("page_turn_zoom")
+class PageTurnZoom(PageTurn):
+    """Lift the whole page toward the camera and settle it back down."""
+
+    ZOOM = 0.35
+
+
+@register("flip_chart")
+class FlipChart(PageTurn):
+    """Swing down from the top edge, like a flip chart."""
+
+    DEFAULT_HINGE = "top"
+    HINGES = ("top", "bottom")
+
+
+@register("page_turn_roll")
+class PageTurnRoll(PageTurn):
+    """Tilt slightly in the plane of the frame, then land square."""
+
+    ROLL = 8.0
+
+
+@register("page_curl")
+class PageCurl(PageTurn):
+    """Bow the sheet during the turn, leaving it flat at both ends."""
+
+    BEND = 0.15
+
+
 __all__ = [
+    "FlipChart",
     "PAGE_PROFILE",
     "PAGE_START_ANGLE",
+    "PageCurl",
     "PageTurn",
     "PageTurnAway",
+    "PageTurnRoll",
+    "PageTurnSlide",
+    "PageTurnZoom",
     "page_angle_keys",
 ]

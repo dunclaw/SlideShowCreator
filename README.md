@@ -16,7 +16,7 @@ Fusion-driven transitions. Soundtrack analysis, beat sync, and titles are planne
 Working end-to-end: an ordered list of media becomes a Resolve timeline with
 animated transitions between every slide.
 
-- `slideshow.project_model` — the slideshow as data (24 transition kinds,
+- `slideshow.project_model` — the slideshow as data (transition choices,
   motions, titles, audio settings, JSON persistence).
 - `slideshow.layout` — pure placement maths: alternating V1/V2 tracks,
   record frames, clamped overlaps.
@@ -60,6 +60,13 @@ Images in the folder are sorted alphabetically; subfolders are not scanned.
 Supported extensions: JPG/JPEG, PNG, TIF/TIFF, BMP, WebP, HEIC (actual import
 support depends on Resolve). **Auto currently uses dissolve**, not an auto-mix.
 The existing builder controls framing and overlap exactly as in the CLI.
+
+For 3D turns, `page_turn` lays down the incoming photo and `page_turn_away`
+lifts the outgoing photo. `page_turn_slide` adds diagonal travel,
+`page_turn_zoom` brings the page toward the camera, `flip_chart` swings down
+from the top, `page_turn_roll` tilts the page, and `page_curl` bends the
+sheet. These movements settle before the cut without changing the photo's
+framing or its ongoing pan and zoom.
 
 Each build saves a `project.json` before modifying Resolve, under
 `SlideShowCreator/projects/<build-id>` in the user's local application data

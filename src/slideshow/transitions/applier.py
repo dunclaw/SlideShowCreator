@@ -277,20 +277,19 @@ def _merge_page_turns(
     """
     if lead_in is None and lead_out is None:
         return None
-    angle = _merge_keyframes(
-        lead_in.angle if lead_in else None,
-        lead_out.angle if lead_out else None,
-        lead_out_offset,
-    )
-    if not angle:
-        return None
     source = lead_in if lead_in is not None else lead_out
-    return PageTurnAnimation(
-        angle=angle,
+    merged = PageTurnAnimation(
         hinge=source.hinge,
         focal_length=source.focal_length,
         cull_backface=source.cull_backface,
+        **{
+            name: _merge_keyframes(
+                getattr(lead_in, name, None), getattr(lead_out, name, None), lead_out_offset
+            )
+            for name in PageTurnAnimation.CHANNELS
+        },
     )
+    return None if merged.is_empty() else merged
 
 
 # --------------------------------------------------------------------------- #

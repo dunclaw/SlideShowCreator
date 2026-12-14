@@ -1144,6 +1144,72 @@ def test_hinge_picks_which_edge_the_page_pivots_on(hinge, sign):
     )
 
 
+@pytest.mark.parametrize("params,sign", [({}, 1), ({"hinge": "bottom"}, -1)])
+def test_flip_chart_uses_the_height_for_both_the_swing_and_camera_fit(params, sign):
+    plan = plan_transition(TransitionChoice("flip_chart", 18, {**params, "focal_length": 8}))
+    spec = merge_clip_plans(length_frames=18, lead_in=plan.incoming)
+    spec.framing = Framing(1080, 1920, 2048, 1536, mode="fill")
+    built = build_comp_graph(_FakeComp(), spec)
+
+    turn = built["transform"]
+    assert turn.inputs[fc.TRANSFORM3D_PIVOT_Y] == sign * 0.5
+    assert turn.inputs[fc.TRANSFORM3D_PIVOT_X] == 0.0
+    assert fc.TRANSFORM3D_ROTATE_Y not in turn.connections
+    assert built["camera_distance"] == pytest.approx(fc.PAGE_CAMERA_CLEARANCE)
+    keys = turn.connections[fc.TRANSFORM3D_ROTATE_X].keyframes
+    assert keys[0][0] == pytest.approx(-sign * fc.page_entry_angle(1.0, built["camera_distance"]))
+    assert keys[17] == [0.0]
+
+
+@pytest.mark.parametrize(
+    "kind,channels",
+    [
+        ("page_turn_slide", (fc.TRANSFORM3D_TRANSLATE_X, fc.TRANSFORM3D_TRANSLATE_Y)),
+        ("page_turn_zoom", (fc.TRANSFORM3D_TRANSLATE_Z,)),
+        ("page_turn_roll", (fc.TRANSFORM3D_ROTATE_Z,)),
+        ("page_curl", ("Amount",)),
+    ],
+)
+def test_page_accents_reverse_and_shift_with_the_turn_without_moving_the_cut(kind, channels):
+    choice = TransitionChoice(kind, 18)
+    incoming = plan_transition(choice).incoming
+    outgoing = plan_transition(choice, incoming_on_top=False).outgoing
+    head = build_comp_graph(_FakeComp(), merge_clip_plans(length_frames=18, lead_in=incoming))
+    tail = build_comp_graph(_FakeComp(), merge_clip_plans(
+        length_frames=30, lead_out=outgoing, lead_out_frames=18
+    ))
+
+    role = "bender" if kind == "page_curl" else "transform"
+    for channel in channels:
+        keys = head[role].connections[channel].keyframes
+        assert keys[0] == keys[17] == [0.0]
+        assert any(value != 0.0 for [value] in keys.values())
+        assert tail[role].connections[channel].keyframes == {
+            29 - frame: value for frame, value in keys.items()
+        }
+    if kind == "page_turn_slide":
+        x = head["transform"].connections[fc.TRANSFORM3D_TRANSLATE_X].keyframes
+        y = head["transform"].connections[fc.TRANSFORM3D_TRANSLATE_Y].keyframes
+        assert x[9][0] == pytest.approx(dict(incoming.page_turn.translate_x)[9] * 16 / 9)
+        assert y[9][0] == pytest.approx(dict(incoming.page_turn.translate_y)[9])
+
+
+def test_zoom_keeps_the_nearest_panned_enlarged_edge_in_front_of_the_lens():
+    plan = plan_transition(TransitionChoice("page_turn_zoom", 21))
+    spec = merge_clip_plans(
+        length_frames=21, lead_in=plan.incoming,
+        motion=TransformAnimation(center=[(0, (0.3, 0.5))], size=[(0, 1.4)]),
+    )
+    built = build_comp_graph(_FakeComp(), spec)
+
+    depth = built["transform"].connections[fc.TRANSFORM3D_TRANSLATE_Z].keyframes
+    assert depth[11][0] > 0
+    width = built["plane_size"][0]
+    # The free edge is 0.5 + 0.2 + 0.7 frame widths from the right hinge.
+    assert built["camera_distance"] >= (1.4 * width + depth[11][0]) * fc.PAGE_CAMERA_CLEARANCE - 1e-9
+    assert built["entry_angle"] == pytest.approx(fc.page_entry_angle(width, built["camera_distance"]))
+
+
 def test_backface_culling_is_on_by_default_and_can_be_turned_off():
     on = build_comp_graph(_FakeComp(), _page_spec())
     off = build_comp_graph(_FakeComp(), _page_spec(cull_backface=False))
@@ -1158,14 +1224,23 @@ def test_backface_culling_is_on_by_default_and_can_be_turned_off():
 def test_page_turn_graph_is_rebuilt_not_duplicated():
     comp = _FakeComp()
 
-    build_comp_graph(comp, _page_spec())
-    build_comp_graph(comp, _page_spec(focal_length=24.0))
+    plan = plan_transition(TransitionChoice("page_curl", 24))
+    curl = build_comp_graph(comp, merge_clip_plans(length_frames=24, lead_in=plan.incoming))
+    assert curl["bender"].connections[fc.SCENE_INPUT] == curl["plane"].Output
+    assert curl["motion_transform"].connections[fc.SCENE_INPUT] == curl["bender"].Output
+    assert curl["plane"].inputs[fc.PLANE_SUBDIVISION_WIDTH] > 10
+    assert curl["plane"].inputs[fc.PLANE_LIT] == 0.0
 
+    rigid = build_comp_graph(comp, _page_spec(hinge="top", focal_length=24.0))
+    assert rigid["motion_transform"].connections[fc.SCENE_INPUT] == rigid["plane"].Output
+    assert rigid["transform"].connections.get(fc.TRANSFORM3D_ROTATE_Y) is None
+    assert rigid["transform"].inputs[fc.TRANSFORM3D_ROTATE_Y] == 0.0
     assert comp.added.count("Shape3D") == 1
     assert comp.added.count("Renderer3D") == 1
 
 
-def test_page_turn_composes_with_ken_burns_motion():
+@pytest.mark.parametrize("kind", ["page_turn", "page_turn_slide", "page_turn_roll"])
+def test_page_turn_composes_with_ken_burns_motion(kind):
     """Regression test: motion used to be silently dropped for a page turn.
 
     build_comp_graph shortcuts straight to build_page_turn_graph whenever a
@@ -1177,10 +1252,13 @@ def test_page_turn_composes_with_ken_burns_motion():
     """
     comp = _FakeComp()
     motion = TransformAnimation(
-        center=[(0, (0.6, 0.5)), (24, (0.5, 0.5))],
+        center=[(0, (0.5, 0.5)), (24, (0.54, 0.48))],
         size=[(0, 1.0), (24, 1.1)],
+        angle=[(0, 5.0), (24, 3.0)],
     )
-    spec = _page_spec(motion=motion)
+    plan = plan_transition(TransitionChoice(kind, 25))
+    spec = merge_clip_plans(length_frames=25, lead_in=plan.incoming, motion=motion)
+    spec.framing = Framing(1920, 1080, 1536, 2048)
 
     built = build_comp_graph(comp, spec)
 
@@ -1189,8 +1267,11 @@ def test_page_turn_composes_with_ken_burns_motion():
     # plain constant on the input.
     assert fc.TRANSFORM3D_SCALE_X in motion_xform.connections
     assert fc.TRANSFORM3D_SCALE_Y in motion_xform.connections
-    assert fc.TRANSFORM3D_TRANSLATE_X in motion_xform.connections
-    assert fc.TRANSFORM3D_TRANSLATE_Y in motion_xform.connections
+    assert motion_xform.connections[fc.TRANSFORM3D_TRANSLATE_X].keyframes[24][0] == pytest.approx(
+        0.04 * 16 / 9
+    )
+    assert motion_xform.connections[fc.TRANSFORM3D_TRANSLATE_Y].keyframes[24][0] == pytest.approx(-0.02)
+    assert motion_xform.connections[fc.TRANSFORM3D_ROTATE_Z].keyframes[24] == [3.0]
 
 
 def test_page_motion_keyframes_convert_center_size_and_angle():
