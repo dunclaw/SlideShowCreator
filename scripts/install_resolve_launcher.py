@@ -1,4 +1,4 @@
-"""Developer installation of the thin menu launcher; first-run wizard is issue #14."""
+"""Install the thin menu launcher from a prepared sidecar."""
 
 import argparse
 import json
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 def scripts_directory():
@@ -18,6 +19,18 @@ def scripts_directory():
             "Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility"
         )
     return Path.home() / ".local/share/DaVinciResolve/Fusion/Scripts/Utility"
+
+
+def replace_file(path, content):
+    temp = tempfile.NamedTemporaryFile(dir=str(path.parent), delete=False)
+    temporary = Path(temp.name)
+    try:
+        with temp:
+            temp.write(content)
+        temporary.replace(path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
 
 
 def main(argv=None):
@@ -41,12 +54,13 @@ def main(argv=None):
     if placeholder not in text:
         raise RuntimeError("Launcher template is missing its CONFIG_PATH placeholder.")
     text = text.replace(placeholder, "\nCONFIG_PATH = {0!r}\n".format(str(config_path)), 1)
-    launcher.write_text(text, encoding="utf-8")
     config = {
         "python": sys.executable,
         "log": str(destination / "SlideShowCreator.log"),
     }
-    config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    # Publish the interpreter pointer last, never a partially written JSON file.
+    replace_file(launcher, text.encode("utf-8"))
+    replace_file(config_path, json.dumps(config, indent=2).encode("utf-8"))
     print("Installed {0}".format(launcher))
     print("Restart Resolve if needed, then choose Workspace > Scripts > SlideShowCreator.")
     print("If no dialog appears, check {0}".format(config["log"]))
