@@ -83,6 +83,7 @@ shortening one overlap can free up budget for the next.
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
 from dataclasses import dataclass, field, replace
 from typing import Callable, List, Optional, Sequence
 
@@ -335,6 +336,96 @@ def _clamp_overlaps(lengths: Sequence[int], requested: Sequence[int]) -> List[in
     return overlaps
 
 
+def _fit_lengths(
+    lengths: List[int], minimums: Sequence[int], maximums: Sequence[int], target: int
+) -> None:
+    """Scale full slide lengths to an exact frame budget, including overlaps."""
+    if not sum(minimums) <= target <= sum(maximums):
+        raise ValueError(
+            "Cannot fit target duration with these overlaps, locked slides and source lengths."
+        )
+
+    # Freeze slides that hit a limit, then redistribute their excess/shortfall
+    # among the others. All original lengths are already within their bounds.
+    remaining = list(range(len(lengths)))
+    while remaining:
+        weight = sum(lengths[i] for i in remaining)
+        shares = {i: lengths[i] * target for i in remaining}
+        free = []
+        for i in remaining:
+            if shares[i] <= minimums[i] * weight:
+                lengths[i] = minimums[i]
+            elif shares[i] >= maximums[i] * weight:
+                lengths[i] = maximums[i]
+            else:
+                free.append(i)
+                continue
+            target -= lengths[i]
+        if len(free) == len(remaining):
+            # Largest remainders get the spare frames; ties keep slide order.
+            for i in free:
+                lengths[i] = shares[i] // weight
+                target -= lengths[i]
+            for i in sorted(free, key=lambda i: shares[i] % weight, reverse=True)[:target]:
+                lengths[i] += 1
+            return
+        remaining = free
+
+
+def _retime(
+    project: SlideshowProject,
+    lengths: List[int],
+    overlaps: Sequence[int],
+    source_frames: Optional[Sequence[Optional[int]]],
+    fps: float,
+    sync_points_seconds: Sequence[float],
+) -> None:
+    """Fit first, then move each boundary by trading frames between its slides."""
+    target = project.target_total_duration_seconds
+    audio = project.audio
+    sync = audio is not None and audio.beat_sync_enabled and len(sync_points_seconds) > 0
+    if target is None and not sync:
+        return
+    if target is not None and (not math.isfinite(target) or target <= 0):
+        raise ValueError("target_total_duration_seconds must be finite and positive.")
+    budget = sum(lengths) if target is None else seconds_to_frames(target, fps) + sum(overlaps)
+    edges = [0, *overlaps, 0]
+    minimums, maximums = [], []
+    for i, item in enumerate(project.items):
+        available = source_frames[i] if source_frames is not None else None
+        minimum = edges[i] + edges[i + 1] + MIN_VISIBLE_FRAMES
+        maximum = available if available is not None and available > 0 else budget
+        minimums.append(lengths[i] if item.locked_duration else minimum)
+        maximums.append(lengths[i] if item.locked_duration else maximum)
+    if target is not None:
+        _fit_lengths(lengths, minimums, maximums, budget)
+
+    if not sync:
+        return
+    tolerance = audio.tolerance_seconds * fps
+    start = 0
+    for i, overlap in enumerate(overlaps):
+        start += lengths[i] - overlap
+        centre = start + overlap / 2
+        pos = bisect_left(sync_points_seconds, centre / fps)
+        nearest = min(
+            sync_points_seconds[max(0, pos - 1):pos + 1],
+            key=lambda seconds: abs(seconds * fps - centre),
+        )
+        distance = nearest * fps - centre
+        delta = round(distance)
+        # Check both the actual hit and the quantised shift. Never move a
+        # boundary to a non-musical position just to squeeze it into budget.
+        if (
+            max(abs(distance), abs(delta)) <= tolerance
+            and minimums[i] <= lengths[i] + delta <= maximums[i]
+            and minimums[i + 1] <= lengths[i + 1] - delta <= maximums[i + 1]
+        ):
+            lengths[i] += delta
+            lengths[i + 1] -= delta
+            start += delta
+
+
 def plan_layout(
     project: SlideshowProject,
     *,
@@ -343,6 +434,7 @@ def plan_layout(
     overlap: bool = True,
     prefers_outgoing_on_top: Optional[OutgoingOnTopPredicate] = None,
     resolve_duration: Optional[DurationResolver] = None,
+    sync_points_seconds: Sequence[float] = (),
 ) -> TimelineLayout:
     """Compute where every clip lands and how long each overlap really is.
 
@@ -365,6 +457,9 @@ def plan_layout(
       that doesn't pass one can't get a silently arbitrary overlap;
       :func:`slideshow.transitions.resolve_duration_frames` is what the
       builder passes.
+    * ``sync_points_seconds`` — sorted hits from the selected analysis stream,
+      relative to the soundtrack start. Fit to the project's target duration
+      first, then snap centres (including cuts) without changing the total.
 
     Raises :class:`ValueError` for an empty project.
     """
@@ -413,6 +508,7 @@ def plan_layout(
                 int(resolve_duration(choice, min(lengths[i], lengths[i + 1])))
             )
     overlaps = _clamp_overlaps(lengths, requested)
+    _retime(project, lengths, overlaps, source_frames, fps, sync_points_seconds)
 
     transitions = [
         replace(choice, duration_frames=d) if d != choice.duration_frames else choice

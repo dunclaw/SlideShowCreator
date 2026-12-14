@@ -31,11 +31,15 @@ sys.path.insert(0, SRC)
 from slideshow.project_model import (  # noqa: E402
     BACKDROP_KINDS,
     FRAMING_MODES,
+    SNAP_TARGETS,
+    AudioSettings,
     FramingSettings,
     SlideshowProject,
     TransitionChoice,
 )
+from slideshow.audio_analysis import prepare_pcm  # noqa: E402
 from slideshow.resolve_bridge import ResolveNotRunningError  # noqa: E402
+from slideshow.soundtrack import Soundtrack  # noqa: E402
 from slideshow.timeline_builder import build_slideshow  # noqa: E402
 from slideshow.transitions import registered_kinds  # noqa: E402
 from slideshow.folder_project import gather_images as _gather  # noqa: E402
@@ -71,6 +75,11 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("folder", nargs="?", help="Folder of images to add to the slideshow")
     p.add_argument("--seconds", type=float, default=4.0, help="Per-slide seconds")
+    p.add_argument("--target-seconds", type=float, help="Fit unlocked slides to this total length")
+    p.add_argument("--soundtrack", help="Music file to place on A1")
+    p.add_argument("--snap-to", choices=sorted(SNAP_TARGETS), help="Snap to cached music hits")
+    p.add_argument("--tolerance", type=float, default=0.25, help="Maximum timing shift in seconds")
+    p.add_argument("--cache", help="Override the default <soundtrack>.beatcache.json")
     p.add_argument(
         "--fit",
         choices=FRAMING_MODES,
@@ -143,6 +152,8 @@ def main(argv=None) -> int:
 
     if not args.folder:
         p.error("folder is required unless --list-transitions is given")
+    if (args.snap_to or args.cache) and not args.soundtrack:
+        p.error("--snap-to and --cache require --soundtrack")
     if not os.path.isdir(args.folder):
         print("Not a directory: {0}".format(args.folder), file=sys.stderr)
         return 2
@@ -214,6 +225,16 @@ def main(argv=None) -> int:
             )
 
     try:
+        project.target_total_duration_seconds = args.target_seconds
+        if args.soundtrack:
+            project.audio = AudioSettings(
+                os.path.abspath(args.soundtrack),
+                beat_sync_enabled=bool(args.snap_to),
+                snap_to=args.snap_to or "beat",
+                tolerance_seconds=args.tolerance,
+                analysis_cache_path=args.cache,
+            )
+            prepare_pcm(Soundtrack(project.audio))
         result = build_slideshow(project, overlap=not args.flat)
     except ResolveNotRunningError as exc:
         print("FAIL: {0}".format(exc), file=sys.stderr)
@@ -223,7 +244,7 @@ def main(argv=None) -> int:
         return 4
 
     print(
-        "Built timeline {0!r} with {1} clips ({2:.1f}s each).".format(
+        "Built timeline {0!r} with {1} slides ({2:.1f}s nominal).".format(
             result.timeline.GetName(), len(paths), args.seconds
         )
     )

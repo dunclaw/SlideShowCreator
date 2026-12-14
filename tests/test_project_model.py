@@ -309,9 +309,10 @@ class TestAudioSettings:
         with pytest.raises(ValueError, match="snap_to must be one of"):
             AudioSettings(soundtrack_path="x.mp3", snap_to="badanimal")
 
-    def test_rejects_negative_tolerance(self):
+    @pytest.mark.parametrize("tolerance", [-0.1, float("inf"), float("nan")])
+    def test_rejects_invalid_tolerance(self, tolerance):
         with pytest.raises(ValueError, match="tolerance_seconds must be >= 0"):
-            AudioSettings(soundtrack_path="x.mp3", tolerance_seconds=-0.1)
+            AudioSettings(soundtrack_path="x.mp3", tolerance_seconds=tolerance)
 
     def test_round_trip(self):
         a = AudioSettings(
@@ -607,8 +608,9 @@ class TestValidate:
         problems = p.validate()
         assert any("default_item_duration_seconds" in m for m in problems)
 
-    def test_negative_target_duration(self):
-        p = SlideshowProject(target_total_duration_seconds=-1.0)
+    @pytest.mark.parametrize("value", [-1.0, float("inf"), float("nan")])
+    def test_invalid_target_duration(self, value):
+        p = SlideshowProject(target_total_duration_seconds=value)
         problems = p.validate()
         assert any("target_total_duration_seconds" in m for m in problems)
 

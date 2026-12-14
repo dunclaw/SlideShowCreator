@@ -2,7 +2,8 @@
 
 A DaVinci Resolve slideshow creator with a native UI Manager dialog launched
 from Resolve's Scripts menu. Inspired by Windows Movie Maker, with rich
-Fusion-driven transitions. Soundtrack analysis and beat sync are planned.
+Fusion-driven transitions. The builder and CLI also support soundtracks, beat
+sync and total-duration fitting. Music controls in the dialog are still planned.
 
 ## Goals
 
@@ -20,7 +21,9 @@ animated transitions between every slide.
   motions, titles, audio settings, JSON persistence).
 - `slideshow.auto_mix` — seeded transition and motion choices made before layout.
 - `slideshow.layout` — pure placement maths: V1/V2 photo tracks, optional V3
-  titles, record frames, clamped overlaps.
+  titles, clamped overlaps, target-duration fitting and beat snapping.
+- `slideshow.audio_analysis` and `slideshow.soundtrack` — optional offline
+  music analysis, cached hit times and A1 playback media.
 - `slideshow.transitions` — plans each transition, then merges the two
   plans that meet on a clip and builds its Fusion node graph.
 - `slideshow.timeline_builder` — the Resolve plumbing that joins them.
@@ -74,8 +77,8 @@ Each build saves a `project.json` before modifying Resolve, under
 `SlideShowCreator/projects/<build-id>` in the user's local application data
 directory (`%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS,
 `$XDG_DATA_HOME` or `~/.local/share` on Linux). The dialog shows the record path.
-Future analysis belongs in the sidecar and stores its numeric results in this
-JSON; timeline rebuilding must not rerun analysis.
+Music analysis uses a separate per-track cache so that projects can share it;
+timeline rebuilding does not rerun analysis.
 
 Invalid input and build failures appear in the dialog. A failed build can leave
 a partial timeline; inspect it before retrying. If the launcher cannot start,
@@ -99,8 +102,6 @@ run `py -3.14 scripts\live_check.py integration`. Other `live_check.py`
 subcommands investigate Fusion behavior and may edit compositions or add them
 to clips; run those only on a disposable timeline.
 
-Still to come: bulk duration fitting and soundtrack analysis / beat sync.
-
 ### Per-slide titles
 
 Attach a `TitleSpec` in Python or set the equivalent `title` object on a media
@@ -123,7 +124,47 @@ last frame or just before the next title starts. Titles cut independently of
 photo transitions and never extend the slideshow. Positions are `top`,
 `center` (default), and `bottom`; use short captions that fit the frame.
 Only the `Text+` style is supported. Standalone title cards are not part of
-the project format.
+the project format. Title timing follows the final fitted and snapped slide
+positions.
+
+### Music and timing
+
+For music without snapping, add `--soundtrack "D:\Music\theme.wav"` to the
+demo command. A 16-bit PCM WAV needs no extra packages. For other formats
+supported by libsndfile (including MP3 and FLAC), or for beat detection,
+install the audio extra **in the sidecar**, not the launcher interpreter.
+Analyze once without Resolve, then build with an open project:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[audio]"
+.\.venv\Scripts\python.exe -m slideshow.audio_analysis "D:\Music\theme.mp3"
+.\.venv\Scripts\python.exe scripts\build_demo_timeline.py "D:\Photos" --soundtrack "D:\Music\theme.mp3" --snap-to beat --tolerance 0.25 --target-seconds 90
+```
+
+- `--snap-to beat`, `downbeat` or `onset` chooses the cached hits. Downbeats
+  estimate the strongest recurring accent in **4/4**, not arbitrary meter.
+  `--tolerance` is the maximum shift in seconds. Without a safe hit a cut or
+  dissolve stays put. An empty stream (e.g. silence) leaves timing unchanged.
+- `--target-seconds` is optional, also works without music and includes
+  overlaps. Fitting scales unlocked slides before snapping; the clamped
+  overlaps, source limits, locks and at least one fully visible frame per
+  slide are preserved. Impossible targets fail rather than drift. Use the
+  analyzer's reported duration to fit to the song.
+- Music starts on **A1** at the first frame. Shorter songs end naturally.
+  Longer songs fade to silence over the last second (or the whole show if
+  shorter), ending with the picture. The source file is never edited.
+
+The analyzer reuses `<soundtrack>.beatcache.json` when the source content
+matches. Use `--cache "D:\Writable\theme.json"` on both commands for an
+alternate location. Re-run the analyzer if the cache is missing or stale.
+The demo can prepare playback audio without analysis; for direct builder
+calls with compressed audio, first run the analyzer with `--decode-only`
+if not using beat sync. Keep any `soundtrack.ssc-*.wav` files alongside the
+cache: these decoded or faded copies are **linked Resolve media**, not
+temporary files. Rebuilds require only the original source, the prepared
+media and (for snapping) the JSON cache, not the audio extra.
+
+Still to come: per-clip motion controls (Ken Burns) and the music picker.
 
 ## Target environment
 

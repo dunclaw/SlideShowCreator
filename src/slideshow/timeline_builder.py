@@ -6,10 +6,11 @@ Two layouts are available:
   adjacent pair overlaps by its transition duration, and every clip gets a
   Fusion comp carrying the transitions on either side of it. This is what
   makes transitions render.
-* **Flat** (``overlap=False``) — one photo track, hard cuts. Without titles
-  this uses the original single ``CreateTimelineFromClips`` call.
+* **Flat** (``overlap=False``) — one photo track, hard cuts. Retains the original
+  ``CreateTimelineFromClips`` call unless titles, music or fitting need the
+  frame-accurate layout.
 
-Both layouts can include independent Text+ overlays on V3.
+Both layouts can include independent Text+ overlays on V3 and music on A1.
 
 The arithmetic lives in :mod:`slideshow.layout`, the transition planning in
 :mod:`slideshow.transitions`, and the Fusion graph construction in
@@ -23,6 +24,7 @@ import os
 from dataclasses import dataclass, field, replace
 from typing import Any, List, Optional, Sequence, Tuple
 
+from .audio_analysis import load_analysis
 from .auto_mix import resolve_auto
 from .fusion_comps import ACCUMULATE_MAX_DEPTH
 from .layout import (
@@ -43,6 +45,7 @@ from .project_model import (
     SlideshowProject,
 )
 from .resolve_bridge import ResolveContext
+from .soundtrack import Soundtrack
 from .titles import insert_titles, validate_titles
 from .transitions import (
     Framing,
@@ -321,6 +324,17 @@ def _ensure_video_tracks(timeline: Any, count: int) -> None:
         timeline.AddTrack("video")
 
 
+def _append_soundtrack(media_pool: Any, timeline: Any, item: Any, origin: int) -> Any:
+    """Place the prepared music on A1 without touching the pool item's marks."""
+    if timeline.GetTrackCount("audio") == 0 and not timeline.AddTrack("audio", "stereo"):
+        raise RuntimeError("Resolve could not create audio track A1.")
+    info = {"mediaPoolItem": item, "mediaType": 2, "trackIndex": 1, "recordFrame": origin}
+    appended = media_pool.AppendToTimeline([info])
+    if not appended:
+        raise RuntimeError("AppendToTimeline placed no soundtrack on A1.")
+    return appended[0]
+
+
 def _outgoing_stays_in_place(plan: Optional[TransitionPlan]) -> bool:
     """True when the outgoing photo is still at rest when its slide ends.
 
@@ -382,6 +396,7 @@ class BuildResult:
     transition_plans: List[Optional[TransitionPlan]] = field(default_factory=list)
     comps_applied: int = 0
     title_items: List[Any] = field(default_factory=list)
+    soundtrack_item: Any = None
 
     def items_for_index(self, index: int) -> List[Any]:
         """Every Resolve ``TimelineItem`` for ``project.items[index]``."""
@@ -466,6 +481,8 @@ class TimelineBuilder:
         media_items: List[Any],
         fps: float,
         resolve_project: Any,
+        track: Optional[Soundtrack],
+        hits: Sequence[float],
     ) -> BuildResult:
         media_types = [_media_type(mpi) for mpi in media_items]
         source_frames = None
@@ -482,7 +499,15 @@ class TimelineBuilder:
             overlap=self.overlap,
             prefers_outgoing_on_top=wants_outgoing_on_top,
             resolve_duration=resolve_duration_frames,
+            sync_points_seconds=hits,
         )
+
+        music = None
+        if track is not None:
+            path = track.playback_path(layout.total_seconds)
+            (music,) = _import_media(media_pool, [str(path)])
+            if music is None:
+                raise RuntimeError("Failed to import soundtrack: {0}".format(path))
 
         timeline = media_pool.CreateEmptyTimeline(project.name)
         if timeline is None:
@@ -530,6 +555,8 @@ class TimelineBuilder:
             title_items=title_items,
         )
 
+        if music is not None:
+            result.soundtrack_item = _append_soundtrack(media_pool, timeline, music, origin)
         if self.overlap and self.apply_transitions:
             self._apply_transitions(project, result, fps)
         return result
@@ -546,23 +573,13 @@ class TimelineBuilder:
         motion = project.motion_for(placed.index)
         if motion.is_static():
             return None
-        slide_frames = seconds_to_frames(
-            project.effective_duration(project.items[placed.index]),
-            fps,
-        )
-        if slide_frames <= 0:
-            return None
+        segments = layout.segments_for_index(placed.index)
+        slide_frames = sum(segment.length_frames for segment in segments)
         full_motion = motion.plan_transform(slide_frames, fps=fps)
         if full_motion.is_empty():
             return None
 
-        segment_start = 0
-        if placed.segment == SEGMENT_TAIL:
-            segment_start = max(0, slide_frames - placed.length_frames)
-        elif placed.segment == SEGMENT_BODY and placed.index > 0:
-            incoming = layout.transitions[placed.index - 1]
-            if not wants_outgoing_on_top(incoming):
-                segment_start = incoming.duration_frames or 0
+        segment_start = placed.record_frame - segments[0].record_frame
 
         def sample(channel, frame):
             """Sample a full-slide channel at an integer frame."""
@@ -775,7 +792,8 @@ class TimelineBuilder:
             return []
         plans = result.transition_plans or []
         sources: List[Tuple[Any, ...]] = []
-        for index in range(slide_index):
+        # Only look up final segment spans for photos that fit in the pile.
+        for index in reversed(range(slide_index)):
             plan = plans[index] if index < len(plans) else None
             if not _outgoing_stays_in_place(plan):
                 continue
@@ -787,21 +805,25 @@ class TimelineBuilder:
                     _normalize_for_resolve(project.items[index].path),
                     size[0],
                     size[1],
-                    TimelineBuilder._final_pose(project, index, fps),
+                    TimelineBuilder._final_pose(project, index, fps, result.layout),
                 )
             )
-        return sources[-ACCUMULATE_MAX_DEPTH:]
+            if len(sources) == ACCUMULATE_MAX_DEPTH:
+                break
+        return sources[::-1]
 
     @staticmethod
     def _final_pose(
-        project: SlideshowProject, index: int, fps: float
+        project: SlideshowProject, index: int, fps: float, layout: Optional[TimelineLayout]
     ) -> Optional[Tuple[Any, ...]]:
         """Return slide *index*'s last displayed ``(center, size, angle, pivot)``."""
         motion = project.motion_for(index)
         if motion.is_static():
             return None
-        slide_frames = seconds_to_frames(
-            project.effective_duration(project.items[index]), fps
+        slide_frames = (
+            sum(c.length_frames for c in layout.segments_for_index(index))
+            if layout is not None
+            else seconds_to_frames(project.effective_duration(project.items[index]), fps)
         )
         if slide_frames <= 0:
             return None
@@ -827,6 +849,15 @@ class TimelineBuilder:
             raise ValueError("SlideshowProject has no items.")
         has_titles = validate_titles(self.project.items)
 
+        # Reject stale/missing analysis before changing Resolve's media pool.
+        track = None
+        hits: Sequence[float] = ()
+        audio = self.project.audio
+        if audio is not None:
+            track = Soundtrack(audio)
+            if audio.beat_sync_enabled:
+                hits = load_analysis(track).hits(audio.snap_to)
+
         ctx = self.context
         resolve_project = ctx.project
         media_pool = ctx.media_pool
@@ -834,9 +865,14 @@ class TimelineBuilder:
         fps = _timeline_fps(resolve_project)
         media_items = self._import(media_pool)
 
-        if not self.overlap and not has_titles:
+        if (
+            not self.overlap
+            and not has_titles
+            and track is None
+            and self.project.target_total_duration_seconds is None
+        ):
             return self._build_flat(media_pool, media_items, fps)
-        return self._build_planned(media_pool, media_items, fps, resolve_project)
+        return self._build_planned(media_pool, media_items, fps, resolve_project, track, hits)
 
 
 def build_slideshow(project: SlideshowProject, **kwargs: Any) -> BuildResult:
