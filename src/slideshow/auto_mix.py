@@ -29,7 +29,7 @@ _VIDEO_EXTS = {
 def _family(kind: str) -> str:
     if kind == "cross_fade":
         return "dissolve"
-    if kind.startswith("page_") or kind in ("flip_chart", "drop", "flip"):
+    if kind.startswith("page_") or kind in ("flip_chart", "drop", "throw", "flip"):
         return "flourish"
     if kind.startswith(("slide_", "push_")):
         return kind.split("_")[0]

@@ -146,11 +146,8 @@ def _merge_keyframes(
 def _sample_at(keyframes: Sequence[Any], frame: int) -> Any:
     """Hold-clamped linear interpolation of *keyframes* at *frame*.
 
-    Frames before the first or after the last keyframe hold that
-    keyframe's value rather than extrapolating — every curve this is
-    used on (transition halves and per-segment motion) is built to reach
-    its neutral pose by its own last keyframe, so holding is equivalent
-    to "this source is inactive outside its own time range".
+    Hold either endpoint rather than extrapolating. A resting pose has
+    only one key, so it contributes the same value at every sample.
     """
     ordered = sorted(keyframes, key=lambda kv: int(kv[0]))
     if frame <= int(ordered[0][0]):
@@ -224,6 +221,25 @@ def _compose_channel(
     return result
 
 
+def compose_transforms(
+    first: Optional[TransformAnimation], second: Optional[TransformAnimation]
+) -> Optional[TransformAnimation]:
+    """Combine simultaneous transforms, including a constant resting pose."""
+    if first is None and second is None:
+        return None
+
+    def channel(name):
+        return _compose_channel(name, (getattr(first, name, None), getattr(second, name, None)))
+
+    merged = TransformAnimation(
+        center=channel("center"),
+        size=channel("size"),
+        angle=channel("angle"),
+        pivot=channel("pivot"),
+    )
+    return None if merged.is_empty() else merged
+
+
 def _merge_transforms(
     lead_in: Optional[TransformAnimation],
     lead_out: Optional[TransformAnimation],
@@ -242,25 +258,23 @@ def _merge_transforms(
     (:func:`_compose_channel`), not spliced, or one of the two curves gets
     silently overwritten wherever their keyframes collide.
     """
-    if lead_in is None and lead_out is None and motion is None:
-        return None
+    if lead_in is None and lead_out is None:
+        return compose_transforms(None, motion)
 
     def channel(name):
-        transition_channel = _merge_keyframes(
-            getattr(lead_in, name, None) if lead_in else None,
-            getattr(lead_out, name, None) if lead_out else None,
+        return _merge_keyframes(
+            getattr(lead_in, name, None),
+            getattr(lead_out, name, None),
             lead_out_offset,
         )
-        motion_channel = getattr(motion, name, None) if motion else None
-        return _compose_channel(name, (transition_channel, motion_channel))
 
-    merged = TransformAnimation(
+    transition = TransformAnimation(
         center=channel("center"),
         size=channel("size"),
         angle=channel("angle"),
         pivot=channel("pivot"),
     )
-    return None if merged.is_empty() else merged
+    return compose_transforms(transition, motion)
 
 
 def _merge_page_turns(
@@ -884,5 +898,6 @@ __all__ = [
     "apply_composite_mode",
     "build_comp_graph",
     "comp_spec_for_clip",
+    "compose_transforms",
     "merge_clip_plans",
 ]

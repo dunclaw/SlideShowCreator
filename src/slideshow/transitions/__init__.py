@@ -54,6 +54,7 @@ from . import effects as _effects  # noqa: F401
 from . import geometry as _geometry  # noqa: F401
 from . import flip as _flip  # noqa: F401
 from . import drop as _drop  # noqa: F401
+from . import throw as _throw  # noqa: F401
 from . import page_turn as _page_turn  # noqa: F401
 
 from .applier import (  # noqa: E402  (must follow the registry imports)
@@ -63,6 +64,7 @@ from .applier import (  # noqa: E402  (must follow the registry imports)
     apply_composite_mode,
     build_comp_graph,
     comp_spec_for_clip,
+    compose_transforms,
     merge_clip_plans,
 )
 
@@ -82,6 +84,7 @@ __all__ = [
     "apply_composite_mode",
     "build_comp_graph",
     "comp_spec_for_clip",
+    "compose_transforms",
     "get_transition",
     "merge_clip_plans",
     "plan_transition",

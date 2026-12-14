@@ -20,13 +20,16 @@ plumbing that joins them.
 
 from __future__ import annotations
 
+import math
 import os
+from collections import deque
 from dataclasses import dataclass, field, replace
+from random import Random
 from typing import Any, List, Optional, Sequence, Tuple
 
 from .audio_analysis import load_analysis
 from .auto_mix import resolve_auto
-from .fusion_comps import ACCUMULATE_MAX_DEPTH
+from .fusion_comps import ACCUMULATE_MAX_DEPTH, TransformAnimation
 from .layout import (
     LOWER_TRACK,
     SEGMENT_BODY,
@@ -52,6 +55,7 @@ from .transitions import (
     TransitionPlan,
     apply_comp_spec,
     comp_spec_for_clip,
+    compose_transforms,
     plan_transition,
     resolve_duration_frames,
     wants_outgoing_on_top,
@@ -335,10 +339,56 @@ def _append_soundtrack(media_pool: Any, timeline: Any, item: Any, origin: int) -
     return appended[0]
 
 
+def _resting_poses(
+    project: SlideshowProject,
+    plans: Sequence[Optional[TransitionPlan]],
+    frame_size: Tuple[int, int],
+) -> List[Optional[TransformAnimation]]:
+    """Draw once per slide, independent of Auto, segment count and motion."""
+    poses: List[Optional[TransformAnimation]] = [None] * len(project.items)
+    thrown = {i + 1 for i, plan in enumerate(plans) if plan and plan.kind == "throw"}
+    if not project.framing.stacked and not thrown:
+        return poses
+
+    rng = Random(f"{project.seed}:poses")
+    aspect = frame_size[0] / frame_size[1]
+    for index in range(len(poses)):
+        # Consume the same draws even for an unposed slide: changing one
+        # boundary to a throw must not move the other prints.
+        dx = rng.uniform(-0.06, 0.06)
+        dy = rng.uniform(-0.04, 0.04)
+        angle = rng.choice((-1, 1)) * rng.uniform(2.0, 8.0)
+        size = rng.uniform(0.76, 0.88)
+        if not project.framing.stacked and index not in thrown:
+            continue
+
+        # Keep even a frame-filling print's rotated corners on the table.
+        tilt = math.radians(abs(angle))
+        width = math.cos(tilt) + math.sin(tilt) / aspect
+        height = math.cos(tilt) + math.sin(tilt) * aspect
+        size = min(size, (0.98 - 2 * abs(dx)) / width, (0.98 - 2 * abs(dy)) / height)
+        poses[index] = TransformAnimation(
+            center=[(0, (0.5 + dx, 0.5 + dy))],
+            size=[(0, size)],
+            angle=[(0, angle)],
+        )
+    return poses
+
+
+def _final_pose(animation: Optional[TransformAnimation]) -> Optional[Tuple[Any, ...]]:
+    """Freeze the composed slide transform at its hand-off to the pile."""
+    if animation is None:
+        return None
+    return tuple(
+        channel[-1][1] if channel else None
+        for channel in (animation.center, animation.size, animation.angle, animation.pivot)
+    )
+
+
 def _outgoing_stays_in_place(plan: Optional[TransitionPlan]) -> bool:
     """True when the outgoing photo is still at rest when its slide ends.
 
-    Cuts and incoming-only transitions (dissolves, dips, drops, slides)
+    Cuts and incoming-only transitions (dissolves, dips, drops, throws, slides)
     leave the outgoing layer untouched, so it can be snapshotted into the
     accumulated pile. Any outgoing effect — a push, peel, fade-out, blur or
     pixelate — means the photo no longer looks like its settled self.
@@ -650,6 +700,8 @@ class TimelineBuilder:
 
         framing = project.framing
         frame_size = _timeline_frame_size(self.context.project)
+        poses = _resting_poses(project, plans, frame_size)
+        pile = deque(maxlen=ACCUMULATE_MAX_DEPTH)
 
         for position, placed in enumerate(clips):
             # A head carries the transition into its slide and a tail the one
@@ -664,19 +716,23 @@ class TimelineBuilder:
                 lead_out_plan = plans[placed.index]
 
             motion = self._motion_for_segment(project, layout, placed, fps=fps)
+            # The 2D Transform and the page's pre-hinge Transform3D both
+            # consume this same posed motion, even on otherwise static clips.
+            pose = poses[placed.index]
+            if pose is not None:
+                motion = compose_transforms(pose, motion)
 
             timeline_item = result.timeline_items[position]
             # Framing has to be applied to *every* segment of a slide, not
             # just the ones carrying a transition: a head that fills and a
             # body that fits would change size mid-slide, turning the
             # split-track seam into a visible jump.
-            sources = self._accumulated_backdrop_sources(project, result, placed.index, fps)
             clip_framing = self._framing_for(
                 timeline_item,
                 framing,
                 frame_size,
                 placed.track_index,
-                backdrop_sources=sources,
+                backdrop_sources=pile,
             )
             if (
                 lead_in_plan is None
@@ -709,7 +765,7 @@ class TimelineBuilder:
                     framing,
                     frame_size,
                     LOWER_TRACK,
-                    backdrop_sources=sources,
+                    backdrop_sources=pile,
                 )
                 clip_framing = (
                     replace(lower_framing, backdrop_fades=True)
@@ -725,6 +781,22 @@ class TimelineBuilder:
                 )
             if apply_comp_spec(timeline_item, spec) is not None:
                 result.comps_applied += 1
+
+            # Each slide has exactly one lower segment. Freeze it once, not
+            # once per later comp; a departing slide must never reappear.
+            if (
+                framing.backdrop == "accumulate"
+                and placed.track_index == LOWER_TRACK
+                and clip_framing is not None
+                and placed.index < len(plans)
+                and _outgoing_stays_in_place(plans[placed.index])
+            ):
+                pile.append((
+                    _normalize_for_resolve(project.items[placed.index].path),
+                    clip_framing.source_width,
+                    clip_framing.source_height,
+                    _final_pose(motion),
+                ))
 
     @staticmethod
     def _framing_for(
@@ -771,74 +843,6 @@ class TimelineBuilder:
                 if on_lower_track and settings.backdrop == "accumulate"
                 else ()
             ),
-        )
-
-    @staticmethod
-    def _accumulated_backdrop_sources(
-        project: SlideshowProject,
-        result: BuildResult,
-        slide_index: int,
-        fps: float = DEFAULT_TIMELINE_FPS,
-    ) -> List[Tuple[Any, ...]]:
-        """Return the bounded, settled pile visible behind *slide_index*.
-
-        Fusion Loaders rebuild the pile directly from source paths, avoiding
-        rendered snapshots and keeping edits to earlier slides live. Each
-        photo joins at its final displayed pose, and only when its outgoing
-        transition leaves it in place — a photo pushed, peeled or faded away
-        has left the frame, so reappearing in the pile would be a pop.
-        """
-        if project.framing.backdrop != "accumulate" or slide_index <= 0:
-            return []
-        plans = result.transition_plans or []
-        sources: List[Tuple[Any, ...]] = []
-        # Only look up final segment spans for photos that fit in the pile.
-        for index in reversed(range(slide_index)):
-            plan = plans[index] if index < len(plans) else None
-            if not _outgoing_stays_in_place(plan):
-                continue
-            size = _source_size(result.media_items[index])
-            if size is None:
-                continue
-            sources.append(
-                (
-                    _normalize_for_resolve(project.items[index].path),
-                    size[0],
-                    size[1],
-                    TimelineBuilder._final_pose(project, index, fps, result.layout),
-                )
-            )
-            if len(sources) == ACCUMULATE_MAX_DEPTH:
-                break
-        return sources[::-1]
-
-    @staticmethod
-    def _final_pose(
-        project: SlideshowProject, index: int, fps: float, layout: Optional[TimelineLayout]
-    ) -> Optional[Tuple[Any, ...]]:
-        """Return slide *index*'s last displayed ``(center, size, angle, pivot)``."""
-        motion = project.motion_for(index)
-        if motion.is_static():
-            return None
-        slide_frames = (
-            sum(c.length_frames for c in layout.segments_for_index(index))
-            if layout is not None
-            else seconds_to_frames(project.effective_duration(project.items[index]), fps)
-        )
-        if slide_frames <= 0:
-            return None
-        animation = motion.plan_transform(slide_frames, fps=fps)
-
-        def last(channel):
-            if not channel:
-                return None
-            return max(channel, key=lambda item: int(item[0]))[1]
-
-        return (
-            last(animation.center),
-            last(animation.size),
-            last(animation.angle),
-            last(animation.pivot),
         )
 
     # -- entry point ------------------------------------------------------- #

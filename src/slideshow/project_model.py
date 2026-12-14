@@ -8,7 +8,8 @@ Top-level shape::
 
     SlideshowProject
     ├── name
-    ├── seed: int                         # reproducible Auto choices
+    ├── seed: int                         # reproducible Auto choices and poses
+    ├── framing: FramingSettings           # fit, backdrop and stacked prints
     ├── default_item_duration_seconds      # used by items without an override
     ├── default_transition: TransitionChoice
     ├── default_motion: MotionChoice
@@ -72,7 +73,7 @@ from .fusion_comps import TransformAnimation
 #: * Geometry     — ``slide_*`` (new clip slides in over old),
 #:   ``push_*`` (both clips move together), ``zoom_in`` / ``zoom_out``
 #:   (zoom-blur transition — NOT to be confused with the per-clip motion
-#:   of the same name), ``flip``, ``drop``.
+#:   of the same name), ``flip``, ``drop``, ``throw``.
 #: * 3D           — ``page_turn``: the incoming photo rotates in about a
 #:   vertical edge like a page being laid down. ``page_turn_away``: the
 #:   outgoing photo lifts off instead, revealing the next one underneath —
@@ -99,6 +100,7 @@ TRANSITION_KINDS: frozenset = frozenset({
     "zoom_in",    "zoom_out",
     "flip",
     "drop",
+    "throw",
     "page_turn",
     "page_turn_away",
     "page_turn_slide",
@@ -551,8 +553,12 @@ class FramingSettings:
     mode: str = "fit"
     backdrop: str = "none"
     backdrop_color: Tuple[float, float, float] = DEFAULT_BACKDROP_COLOR
+    #: Give every slide a seeded print pose, not just those arriving by throw.
+    stacked: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.stacked, bool):
+            raise ValueError("FramingSettings.stacked must be a boolean.")
         if self.mode not in FRAMING_MODES:
             raise ValueError(
                 "FramingSettings.mode must be one of {0}, got {1!r}".format(
@@ -587,13 +593,14 @@ class FramingSettings:
 
     def is_default(self) -> bool:
         """True when these settings ask for exactly Resolve's own behaviour."""
-        return self.mode == "fit" and self.backdrop == "none"
+        return self.mode == "fit" and self.backdrop == "none" and not self.stacked
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "mode": self.mode,
             "backdrop": self.backdrop,
             "backdrop_color": list(self.backdrop_color),
+            "stacked": self.stacked,
         }
 
     @classmethod
@@ -603,6 +610,7 @@ class FramingSettings:
             mode=str(data.get("mode", "fit")),
             backdrop=str(data.get("backdrop", "none")),
             backdrop_color=tuple(float(c) for c in color),
+            stacked=data.get("stacked", False),
         )
 
 
