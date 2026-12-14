@@ -4,8 +4,10 @@ Usage (Resolve must be running and have an open project):
     py -3.14 scripts\\build_demo_timeline.py <folder> [options]
 
 Options of note:
-    --transition KIND   transition between slides (default: dissolve).
+    --transition KIND   transition between slides (default: dissolve, auto for a mix).
                         Use ``--list-transitions`` to see them all.
+    --seed N            repeatable Auto mix and print poses (default: 0).
+    --stacked           tilt and offset every print; pairs with --transition throw.
     --frames N          transition length in frames. Omit it and the length
                         is derived from the slide length, which is normal.
     --sweep             build one timeline that uses a *different* transition
@@ -30,11 +32,15 @@ sys.path.insert(0, SRC)
 from slideshow.project_model import (  # noqa: E402
     BACKDROP_KINDS,
     FRAMING_MODES,
+    SNAP_TARGETS,
+    AudioSettings,
     FramingSettings,
     SlideshowProject,
     TransitionChoice,
 )
+from slideshow.audio_analysis import prepare_pcm  # noqa: E402
 from slideshow.resolve_bridge import ResolveNotRunningError  # noqa: E402
+from slideshow.soundtrack import Soundtrack  # noqa: E402
 from slideshow.timeline_builder import build_slideshow  # noqa: E402
 from slideshow.transitions import registered_kinds  # noqa: E402
 from slideshow.folder_project import gather_images as _gather  # noqa: E402
@@ -70,6 +76,11 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("folder", nargs="?", help="Folder of images to add to the slideshow")
     p.add_argument("--seconds", type=float, default=4.0, help="Per-slide seconds")
+    p.add_argument("--target-seconds", type=float, help="Fit unlocked slides to this total length")
+    p.add_argument("--soundtrack", help="Music file to place on A1")
+    p.add_argument("--snap-to", choices=sorted(SNAP_TARGETS), help="Snap to cached music hits")
+    p.add_argument("--tolerance", type=float, default=0.25, help="Maximum timing shift in seconds")
+    p.add_argument("--cache", help="Override the default <soundtrack>.beatcache.json")
     p.add_argument(
         "--fit",
         choices=FRAMING_MODES,
@@ -82,18 +93,23 @@ def main(argv=None) -> int:
     p.add_argument(
         "--backdrop",
         choices=BACKDROP_KINDS,
-        default="none",
-        help="What fills the bars in 'fit' mode (default: none, i.e. transparent)",
+        help="What shows behind the photo (default: accumulate with --stacked, otherwise none)",
+    )
+    p.add_argument(
+        "--stacked",
+        action="store_true",
+        help="Give each photo a seeded tilt, offset and scale",
     )
     p.add_argument(
         "--backdrop-color",
         default="0,0,0",
-        help="Comma-separated R,G,B in 0..1 for --backdrop solid",
+        help="Comma-separated R,G,B in 0..1 for the solid or accumulate backdrop",
     )
     p.add_argument("--name", default="SlideShowCreator Demo", help="Timeline name")
     p.add_argument(
         "--transition", default="dissolve", help="Transition kind between slides"
     )
+    p.add_argument("--seed", type=int, default=0, help="Seed for the Auto mix and print poses")
     p.add_argument(
         "--frames",
         type=int,
@@ -133,13 +149,16 @@ def main(argv=None) -> int:
     )
     args = p.parse_args(argv)
 
+    transition_kinds = ["auto"] + registered_kinds()
     if args.list_transitions:
-        for kind in registered_kinds():
+        for kind in transition_kinds:
             print(kind)
         return 0
 
     if not args.folder:
         p.error("folder is required unless --list-transitions is given")
+    if (args.snap_to or args.cache) and not args.soundtrack:
+        p.error("--snap-to and --cache require --soundtrack")
     if not os.path.isdir(args.folder):
         print("Not a directory: {0}".format(args.folder), file=sys.stderr)
         return 2
@@ -159,6 +178,8 @@ def main(argv=None) -> int:
             return 2
     if args.sweep and args.flat:
         p.error("--sweep needs the overlapping layout, so it can't be used with --flat")
+    if args.stacked and args.flat:
+        p.error("--stacked needs Fusion comps, so it can't be used with --flat")
 
     paths = _gather(args.folder)
     if args.sweep:
@@ -180,11 +201,10 @@ def main(argv=None) -> int:
         print("No images found in {0}".format(args.folder), file=sys.stderr)
         return 2
 
-    if not args.sweep and args.transition not in registered_kinds() \
-            and args.transition != "none":
+    if not args.sweep and args.transition not in transition_kinds:
         print(
             "Unknown transition {0!r}. Known kinds: {1}".format(
-                args.transition, ", ".join(registered_kinds())
+                args.transition, ", ".join(transition_kinds)
             ),
             file=sys.stderr,
         )
@@ -195,14 +215,15 @@ def main(argv=None) -> int:
         name = "SSC Transition Sweep"
 
     project = SlideshowProject.from_paths(
-        paths, name=name, default_item_duration_seconds=args.seconds
+        paths, name=name, default_item_duration_seconds=args.seconds, seed=args.seed
     )
     project.default_transition = TransitionChoice(
         kind=args.transition, duration_frames=args.frames
     )
     project.framing = FramingSettings(
         mode=args.fit,
-        backdrop=args.backdrop,
+        stacked=args.stacked,
+        backdrop=args.backdrop or ("accumulate" if args.stacked else "none"),
         backdrop_color=tuple(float(c) for c in args.backdrop_color.split(",")),
     )
     if args.sweep:
@@ -212,6 +233,16 @@ def main(argv=None) -> int:
             )
 
     try:
+        project.target_total_duration_seconds = args.target_seconds
+        if args.soundtrack:
+            project.audio = AudioSettings(
+                os.path.abspath(args.soundtrack),
+                beat_sync_enabled=bool(args.snap_to),
+                snap_to=args.snap_to or "beat",
+                tolerance_seconds=args.tolerance,
+                analysis_cache_path=args.cache,
+            )
+            prepare_pcm(Soundtrack(project.audio))
         result = build_slideshow(project, overlap=not args.flat)
     except ResolveNotRunningError as exc:
         print("FAIL: {0}".format(exc), file=sys.stderr)
@@ -221,7 +252,7 @@ def main(argv=None) -> int:
         return 4
 
     print(
-        "Built timeline {0!r} with {1} clips ({2:.1f}s each).".format(
+        "Built timeline {0!r} with {1} slides ({2:.1f}s nominal).".format(
             result.timeline.GetName(), len(paths), args.seconds
         )
     )

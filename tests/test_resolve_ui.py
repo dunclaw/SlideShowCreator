@@ -30,6 +30,7 @@ def test_folder_project_uses_same_alphabetical_order_as_demo(images):
     assert project.name == "Family"
     assert project.default_item_duration_seconds == 2.5
     assert project.default_transition.kind == "auto"
+    assert project.framing.is_default()
     assert all(Path(item.path).is_absolute() for item in project.items)
 
 
@@ -128,11 +129,16 @@ def dialog(images, monkeypatch, tmp_path):
 
 
 def test_build_saves_json_before_using_existing_builder(dialog, monkeypatch, tmp_path):
+    dialog.items["Transition"].CurrentIndex = dialog.transition_kinds.index("auto")
+    dialog.items["Stacked"].Checked = True
+
     def build(project, context):
         records = list((tmp_path / "records").glob("*/project.json"))
         assert len(records) == 1
         saved = SlideshowProject.load_from_file(str(records[0]))
         assert saved.to_dict() == project.to_dict()
+        assert saved.default_transition.kind == "auto"
+        assert saved.framing.stacked and saved.framing.backdrop == "accumulate"
         assert context.resolve is dialog.context.resolve
         assert not dialog.items["Build"].Enabled
         return SimpleNamespace(timeline=SimpleNamespace(GetName=lambda: project.name))
@@ -206,7 +212,7 @@ def test_launcher_missing_setup_is_actionable(tmp_path, capsys):
     load_launcher(tmp_path)()
     error = capsys.readouterr().err
     assert "could not start" in error
-    assert "install_resolve_launcher.py" in error
+    assert "Setup.js" in error and "Install or repair" in error
     assert str(tmp_path / "SlideShowCreator.json") in error
 
 
@@ -238,7 +244,7 @@ def test_launcher_deleted_venv_is_actionable(tmp_path, capsys):
         encoding="utf-8",
     )
     load_launcher(tmp_path)()
-    assert "Sidecar Python not found" in capsys.readouterr().err
+    assert "Python is missing" in capsys.readouterr().err
 
 
 def test_launcher_malformed_config_is_actionable(tmp_path, capsys):

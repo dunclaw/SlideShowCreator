@@ -730,6 +730,32 @@ class TestDrop:
             assert center[-1] == (duration, (0.5, 0.5)), duration
 
 
+def test_throw_rotates_and_overshoots_without_displacing_the_pile():
+    plan = plan_transition(TransitionChoice("throw", 24))
+    assert plan.outgoing.is_empty()
+    path = plan.incoming.transform
+    x, y = path.center[0][1]
+    assert x < -0.5 and y > 1.0 and path.angle[0][1] < 0
+    assert any(x > 0.5 and y < 0.5 for _, (x, y) in path.center)
+    assert any(degrees > 0 for _, degrees in path.angle)
+
+
+@pytest.mark.parametrize("duration", [1, 2, 3, 4, 8, 24])
+def test_throw_settles_on_the_last_visible_frame_even_when_clamped(duration):
+    choice = TransitionChoice("throw", duration)
+    path = plan_transition(choice).incoming.transform
+    mirrored = plan_transition(choice, incoming_on_top=False).outgoing.transform
+    for name, rest in (("center", (0.5, 0.5)), ("angle", 0.0)):
+        keys = getattr(path, name)
+        frames = [frame for frame, _ in keys]
+        assert frames[0] == 0
+        assert frames == sorted(set(frames))
+        assert keys[-1] == (duration - 1, rest)
+        assert getattr(mirrored, name) == [
+            (duration - 1 - frame, value) for frame, value in reversed(keys)
+        ]
+
+
 # --------------------------------------------------------------------------- #
 # Mirroring — adapting a plan when the incoming clip is on the lower track
 # --------------------------------------------------------------------------- #
@@ -911,6 +937,17 @@ class TestPageTurn:
             frames = [frame for frame, _ in keys]
             assert frames == sorted(set(frames)), duration
             assert frames[-1] == duration - 1
+
+    @pytest.mark.parametrize("duration", [1, 2, 3])
+    def test_short_slide_turns_never_displace_an_endpoint(self, duration):
+        page = plan_transition(TransitionChoice("page_turn_slide", duration)).incoming.page_turn
+        assert page.angle[-1] == (duration - 1, 0.0)
+        if duration < 3:
+            assert not page.translate_x and not page.translate_y
+        else:
+            assert page.translate_x[0] == (0, 0.0)
+            assert page.translate_x[1][1] < 0.0
+            assert page.translate_x[-1] == (2, 0.0)
 
     def test_the_arc_is_front_loaded(self):
         keys = page_angle_keys(100, 100.0)

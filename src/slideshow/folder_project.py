@@ -3,7 +3,7 @@
 import math
 from pathlib import Path
 
-from .project_model import SlideshowProject, TransitionChoice
+from .project_model import FramingSettings, SlideshowProject, TransitionChoice
 from .transitions import registered_kinds
 
 
@@ -22,7 +22,7 @@ def gather_images(folder):
     ]
 
 
-def project_from_folder(folder, seconds, transition, name):
+def project_from_folder(folder, seconds, transition, name, *, stacked=False):
     """Validate dialog input before importing any media or creating a timeline."""
     name = name.strip()
     if not name:
@@ -40,9 +40,12 @@ def project_from_folder(folder, seconds, transition, name):
     paths = gather_images(folder)
     if not paths:
         raise ValueError("No supported images found in {0}.".format(folder))
-    return SlideshowProject.from_paths(
+    project = SlideshowProject.from_paths(
         paths,
         name=name,
         default_item_duration_seconds=seconds,
         default_transition=TransitionChoice(kind=transition),
     )
+    if stacked:
+        project.framing = FramingSettings(stacked=True, backdrop="accumulate")
+    return project

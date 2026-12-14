@@ -32,7 +32,7 @@ class SlideshowDialog:
             {
                 "ID": "SlideShowCreator",
                 "WindowTitle": "SlideShowCreator",
-                "Geometry": [200, 200, 640, 330],
+                "Geometry": [200, 200, 640, 360],
             },
             ui.VGroup([
                 ui.HGroup([
@@ -46,13 +46,19 @@ class SlideshowDialog:
                     ui.Label({"Text": "Transition", "Weight": 0}),
                     ui.ComboBox({"ID": "Transition"}),
                 ]),
+                ui.CheckBox({
+                    "ID": "Stacked",
+                    "Text": "Stack photos (tilt each print and keep earlier photos underneath)",
+                    "Checked": False,
+                    "Weight": 0,
+                }),
                 ui.HGroup([
                     ui.Label({"Text": "Timeline name", "Weight": 0}),
                     ui.LineEdit({"ID": "Name", "Text": "Slideshow"}),
                 ]),
                 ui.Label({
                     "Text": "Images are sorted alphabetically (no subfolders). "
-                            "Auto currently uses dissolve.",
+                            "Auto mixes transitions, favoring dissolves and fades.",
                     "WordWrap": True,
                     "Weight": 0,
                 }),
@@ -67,7 +73,7 @@ class SlideshowDialog:
             raise RuntimeError("Resolve UI Manager could not create the SlideShowCreator dialog.")
         self.items = self.window.GetItems()
         self.items["Transition"].AddItems(
-            ["Auto (currently dissolve)", "None (hard cuts)"] + list(registered_kinds())
+            ["Auto (mix)", "None (hard cuts)"] + list(registered_kinds())
         )
         self.items["Transition"].CurrentIndex = self.transition_kinds.index("dissolve")
         self.window.On.SlideShowCreator.Close = self.close
@@ -98,6 +104,7 @@ class SlideshowDialog:
                 self.items["Seconds"].Text,
                 self.transition_kinds[self.items["Transition"].CurrentIndex],
                 self.items["Name"].Text,
+                stacked=self.items["Stacked"].Checked,
             )
             # Resolve may have changed projects while this dialog was open.
             resolve_project = self.context.project

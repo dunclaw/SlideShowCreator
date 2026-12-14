@@ -6,9 +6,11 @@ Two layouts are available:
   adjacent pair overlaps by its transition duration, and every clip gets a
   Fusion comp carrying the transitions on either side of it. This is what
   makes transitions render.
-* **Flat** (``overlap=False``) — the original MVP: one track, hard cuts,
-  built with a single ``CreateTimelineFromClips`` call. Kept because it is
-  a useful A/B baseline when a build misbehaves in Resolve.
+* **Flat** (``overlap=False``) — one photo track, hard cuts. Retains the original
+  ``CreateTimelineFromClips`` call unless titles, music or fitting need the
+  frame-accurate layout.
+
+Both layouts can include independent Text+ overlays on V3 and music on A1.
 
 The arithmetic lives in :mod:`slideshow.layout`, the transition planning in
 :mod:`slideshow.transitions`, and the Fusion graph construction in
@@ -18,11 +20,16 @@ plumbing that joins them.
 
 from __future__ import annotations
 
+import math
 import os
+from collections import deque
 from dataclasses import dataclass, field, replace
+from random import Random
 from typing import Any, List, Optional, Sequence, Tuple
 
-from .fusion_comps import ACCUMULATE_MAX_DEPTH
+from .audio_analysis import load_analysis
+from .auto_mix import resolve_auto
+from .fusion_comps import ACCUMULATE_MAX_DEPTH, TransformAnimation
 from .layout import (
     LOWER_TRACK,
     SEGMENT_BODY,
@@ -39,14 +46,16 @@ from .project_model import (
     FramingSettings,
     MediaItem,
     SlideshowProject,
-    TransitionChoice,
 )
 from .resolve_bridge import ResolveContext
+from .soundtrack import Soundtrack
+from .titles import insert_titles, validate_titles
 from .transitions import (
     Framing,
     TransitionPlan,
     apply_comp_spec,
     comp_spec_for_clip,
+    compose_transforms,
     plan_transition,
     resolve_duration_frames,
     wants_outgoing_on_top,
@@ -54,11 +63,6 @@ from .transitions import (
 
 
 DEFAULT_TIMELINE_FPS = 24.0
-
-#: ``kind="auto"`` needs the auto-mix planner, which doesn't exist yet. Until
-#: it does, an auto transition builds as this kind rather than failing the
-#: whole build.
-AUTO_FALLBACK_KIND = "dissolve"
 
 
 def _timeline_fps(project: Any, fallback: float = DEFAULT_TIMELINE_FPS) -> float:
@@ -220,7 +224,15 @@ def _import_media(media_pool: Any, paths: Sequence[str]) -> List[Any]:
     return ordered
 
 
-def _source_frame_count(media_pool_item: Any) -> Optional[int]:
+def _media_type(media_pool_item: Any) -> str:
+    """Read Resolve's clip type even when source length limits are disabled."""
+    try:
+        return (media_pool_item.GetClipProperty("Type") or "").lower()
+    except Exception:
+        return ""
+
+
+def _source_frame_count(media_pool_item: Any, clip_type: str) -> Optional[int]:
     """Frames available in the source media, or ``None`` for "unbounded".
 
     Stills are unbounded — they stretch to any timeline length — and Resolve
@@ -228,10 +240,6 @@ def _source_frame_count(media_pool_item: Any) -> Optional[int]:
     limit. Anything we can't read confidently is treated as unbounded too:
     over-trimming a clip is a worse failure than not trimming it.
     """
-    try:
-        clip_type = (media_pool_item.GetClipProperty("Type") or "").lower()
-    except Exception:
-        clip_type = ""
     if clip_type and clip_type != "video":
         return None
     try:
@@ -320,40 +328,67 @@ def _ensure_video_tracks(timeline: Any, count: int) -> None:
         timeline.AddTrack("video")
 
 
-def _concrete_choice(choice: TransitionChoice) -> TransitionChoice:
-    """Substitute a concrete kind for ``auto`` until the auto planner lands."""
-    if choice.kind != "auto":
-        return choice
-    return TransitionChoice(
-        kind=AUTO_FALLBACK_KIND,
-        duration_frames=choice.duration_frames,
-        params=dict(choice.params),
+def _append_soundtrack(media_pool: Any, timeline: Any, item: Any, origin: int) -> Any:
+    """Place the prepared music on A1 without touching the pool item's marks."""
+    if timeline.GetTrackCount("audio") == 0 and not timeline.AddTrack("audio", "stereo"):
+        raise RuntimeError("Resolve could not create audio track A1.")
+    info = {"mediaPoolItem": item, "mediaType": 2, "trackIndex": 1, "recordFrame": origin}
+    appended = media_pool.AppendToTimeline([info])
+    if not appended:
+        raise RuntimeError("AppendToTimeline placed no soundtrack on A1.")
+    return appended[0]
+
+
+def _resting_poses(
+    project: SlideshowProject,
+    plans: Sequence[Optional[TransitionPlan]],
+    frame_size: Tuple[int, int],
+) -> List[Optional[TransformAnimation]]:
+    """Draw once per slide, independent of Auto, segment count and motion."""
+    poses: List[Optional[TransformAnimation]] = [None] * len(project.items)
+    thrown = {i + 1 for i, plan in enumerate(plans) if plan and plan.kind == "throw"}
+    if not project.framing.stacked and not thrown:
+        return poses
+
+    rng = Random(f"{project.seed}:poses")
+    aspect = frame_size[0] / frame_size[1]
+    for index in range(len(poses)):
+        # Consume the same draws even for an unposed slide: changing one
+        # boundary to a throw must not move the other prints.
+        dx = rng.uniform(-0.06, 0.06)
+        dy = rng.uniform(-0.04, 0.04)
+        angle = rng.choice((-1, 1)) * rng.uniform(2.0, 8.0)
+        size = rng.uniform(0.76, 0.88)
+        if not project.framing.stacked and index not in thrown:
+            continue
+
+        # Keep even a frame-filling print's rotated corners on the table.
+        tilt = math.radians(abs(angle))
+        width = math.cos(tilt) + math.sin(tilt) / aspect
+        height = math.cos(tilt) + math.sin(tilt) * aspect
+        size = min(size, (0.98 - 2 * abs(dx)) / width, (0.98 - 2 * abs(dy)) / height)
+        poses[index] = TransformAnimation(
+            center=[(0, (0.5 + dx, 0.5 + dy))],
+            size=[(0, size)],
+            angle=[(0, angle)],
+        )
+    return poses
+
+
+def _final_pose(animation: Optional[TransformAnimation]) -> Optional[Tuple[Any, ...]]:
+    """Freeze the composed slide transform at its hand-off to the pile."""
+    if animation is None:
+        return None
+    return tuple(
+        channel[-1][1] if channel else None
+        for channel in (animation.center, animation.size, animation.angle, animation.pivot)
     )
-
-
-def _prefers_outgoing_on_top(choice: TransitionChoice) -> bool:
-    """Layout hook: does this boundary need the outgoing slide on V2?
-
-    Resolves ``auto`` first, so a layout decision and the plan built from it
-    can't disagree about which kind is actually running.
-    """
-    return wants_outgoing_on_top(_concrete_choice(choice))
-
-
-def _resolve_duration(choice: TransitionChoice, slide_frames: int) -> int:
-    """Layout hook: how long should this boundary's overlap be?
-
-    Resolves ``auto`` first for the same reason
-    :func:`_prefers_outgoing_on_top` does — the length has to come from the
-    kind that will actually run.
-    """
-    return resolve_duration_frames(_concrete_choice(choice), slide_frames)
 
 
 def _outgoing_stays_in_place(plan: Optional[TransitionPlan]) -> bool:
     """True when the outgoing photo is still at rest when its slide ends.
 
-    Cuts and incoming-only transitions (dissolves, dips, drops, slides)
+    Cuts and incoming-only transitions (dissolves, dips, drops, throws, slides)
     leave the outgoing layer untouched, so it can be snapshotted into the
     accumulated pile. Any outgoing effect — a push, peel, fade-out, blur or
     pixelate — means the photo no longer looks like its settled self.
@@ -400,7 +435,8 @@ class BuildResult:
     :meth:`items_for_index` to get back to ``project.items``.
     ``media_items`` is index-aligned with ``project.items``, and
     ``transition_plans[i]`` is the plan between item ``i`` and ``i + 1``
-    (``None`` for a hard cut).
+    (``None`` for a hard cut). ``title_items`` is aligned with ``layout.titles``
+    and kept separate from the photo segments.
     """
 
     timeline: Any = None
@@ -409,6 +445,8 @@ class BuildResult:
     media_items: List[Any] = field(default_factory=list)
     transition_plans: List[Optional[TransitionPlan]] = field(default_factory=list)
     comps_applied: int = 0
+    title_items: List[Any] = field(default_factory=list)
+    soundtrack_item: Any = None
 
     def items_for_index(self, index: int) -> List[Any]:
         """Every Resolve ``TimelineItem`` for ``project.items[index]``."""
@@ -485,37 +523,57 @@ class TimelineBuilder:
             )
         return BuildResult(timeline=timeline, media_items=media_items)
 
-    # -- overlapping layout ------------------------------------------------ #
+    # -- frame-accurate layout --------------------------------------------- #
 
-    def _build_overlapping(
+    def _build_planned(
         self,
         media_pool: Any,
         media_items: List[Any],
         fps: float,
         resolve_project: Any,
+        track: Optional[Soundtrack],
+        hits: Sequence[float],
     ) -> BuildResult:
+        media_types = [_media_type(mpi) for mpi in media_items]
         source_frames = None
         if self.respect_source_length:
-            source_frames = [_source_frame_count(mpi) for mpi in media_items]
+            source_frames = [
+                _source_frame_count(mpi, kind) for mpi, kind in zip(media_items, media_types)
+            ]
 
+        project = resolve_auto(self.project, fps=fps, media_types=media_types)
         layout = plan_layout(
-            self.project,
+            project,
             fps=fps,
             source_frames=source_frames,
-            prefers_outgoing_on_top=_prefers_outgoing_on_top,
-            resolve_duration=_resolve_duration,
+            overlap=self.overlap,
+            prefers_outgoing_on_top=wants_outgoing_on_top,
+            resolve_duration=resolve_duration_frames,
+            sync_points_seconds=hits,
         )
 
-        timeline = media_pool.CreateEmptyTimeline(self.project.name)
+        music = None
+        if track is not None:
+            path = track.playback_path(layout.total_seconds)
+            (music,) = _import_media(media_pool, [str(path)])
+            if music is None:
+                raise RuntimeError("Failed to import soundtrack: {0}".format(path))
+
+        timeline = media_pool.CreateEmptyTimeline(project.name)
         if timeline is None:
             raise RuntimeError(
                 "MediaPool.CreateEmptyTimeline returned None for project "
-                "{0!r}.".format(self.project.name)
+                "{0!r}.".format(project.name)
             )
         # AppendToTimeline targets the *current* timeline, so make ours current.
-        resolve_project.SetCurrentTimeline(timeline)
-        _ensure_video_tracks(timeline, layout.track_count)
+        if not resolve_project.SetCurrentTimeline(timeline):
+            raise RuntimeError("Could not activate the new slideshow timeline.")
         origin = _timeline_start_frame(timeline)
+        title_items = []
+        if layout.titles:
+            title_items = insert_titles(timeline, layout.titles, origin)
+        else:
+            _ensure_video_tracks(timeline, layout.track_count)
 
         timeline_items: List[Any] = []
         for placed in layout.clips:
@@ -530,7 +588,7 @@ class TimelineBuilder:
                     "AppendToTimeline placed nothing for item {0} ({1!r}) at "
                     "frame {2} on V{3}.".format(
                         placed.index,
-                        self.project.items[placed.index].path,
+                        project.items[placed.index].path,
                         placed.record_frame + origin,
                         placed.track_index,
                     )
@@ -544,10 +602,13 @@ class TimelineBuilder:
             layout=layout,
             timeline_items=timeline_items,
             media_items=media_items,
+            title_items=title_items,
         )
 
-        if self.apply_transitions:
-            self._apply_transitions(result, fps)
+        if music is not None:
+            result.soundtrack_item = _append_soundtrack(media_pool, timeline, music, origin)
+        if self.overlap and self.apply_transitions:
+            self._apply_transitions(project, result, fps)
         return result
 
     @staticmethod
@@ -562,41 +623,13 @@ class TimelineBuilder:
         motion = project.motion_for(placed.index)
         if motion.is_static():
             return None
-        slide_frames = seconds_to_frames(
-            project.effective_duration(project.items[placed.index]),
-            fps,
-        )
-        if slide_frames <= 0:
-            return None
+        segments = layout.segments_for_index(placed.index)
+        slide_frames = sum(segment.length_frames for segment in segments)
         full_motion = motion.plan_transform(slide_frames, fps=fps)
         if full_motion.is_empty():
             return None
 
-        lead_in = 0
-        if placed.index > 0 and placed.index - 1 < len(layout.transitions):
-            lead_in = layout.transitions[placed.index - 1].duration_frames or 0
-        lead_out = 0
-        if placed.index < len(layout.transitions):
-            lead_out = layout.transitions[placed.index].duration_frames or 0
-
-        outgoing_on_top = [
-            bool(choice.duration_frames and _prefers_outgoing_on_top(choice))
-            for choice in layout.transitions
-        ]
-        head_frames = 0 if placed.index == 0 or outgoing_on_top[placed.index - 1] else lead_in
-        tail_frames = lead_out if (
-            placed.index < len(layout.transitions) and outgoing_on_top[placed.index]
-        ) else 0
-
-        if placed.segment == SEGMENT_HEAD:
-            segment_start = 0
-        elif placed.segment == SEGMENT_TAIL:
-            segment_start = slide_frames - tail_frames
-        else:
-            segment_start = head_frames
-
-        if segment_start < 0:
-            segment_start = 0
+        segment_start = placed.record_frame - segments[0].record_frame
 
         def sample(channel, frame):
             """Sample a full-slide channel at an integer frame."""
@@ -645,7 +678,9 @@ class TimelineBuilder:
             pivot=shrink(full_motion.pivot),
         )
 
-    def _apply_transitions(self, result: BuildResult, fps: float) -> None:
+    def _apply_transitions(
+        self, project: SlideshowProject, result: BuildResult, fps: float
+    ) -> None:
         """Plan every transition and push the merged result into each comp."""
         layout = result.layout
         clips = layout.clips
@@ -656,15 +691,38 @@ class TimelineBuilder:
                 continue
             plans.append(
                 plan_transition(
-                    _concrete_choice(choice),
+                    choice,
                     fps=fps,
                     incoming_on_top=_incoming_on_top(layout, index),
                 )
             )
-        result.transition_plans = plans
 
-        framing = self.project.framing
+        framing = project.framing
         frame_size = _timeline_frame_size(self.context.project)
+        poses = _resting_poses(project, plans, frame_size)
+        clip_overhang = framing.mode == "fill" and any(poses)
+        for index, plan in enumerate(plans):
+            if plan is None:
+                continue
+            last = plan.duration_frames - 1
+            fade = max(1, round(last / 3))
+            if plan.outgoing.page_turn and poses[index] and plan.incoming.is_empty():
+                # A tilted page cannot hide every corner of the next print.
+                # Reveal it over the existing pile as the page begins to lift.
+                plans[index] = replace(
+                    plan, incoming=replace(plan.incoming, blend=[(0, 0.0), (fade, 1.0)])
+                )
+            elif (
+                plan.incoming.page_turn and poses[index + 1] and plan.outgoing.is_empty()
+                and framing.backdrop != "accumulate" and last > 0
+            ):
+                # On landing, exposed corners of the old print must disappear
+                # before V2 cuts to the body, unless the pile keeps that print.
+                plans[index] = replace(
+                    plan, outgoing=replace(plan.outgoing, blend=[(last - fade, 1.0), (last, 0.0)])
+                )
+        result.transition_plans = plans
+        pile = deque(maxlen=ACCUMULATE_MAX_DEPTH)
 
         for position, placed in enumerate(clips):
             # A head carries the transition into its slide and a tail the one
@@ -678,7 +736,12 @@ class TimelineBuilder:
             if placed.lead_out_frames > 0 and placed.index < len(plans):
                 lead_out_plan = plans[placed.index]
 
-            motion = self._motion_for_segment(self.project, layout, placed, fps=fps)
+            motion = self._motion_for_segment(project, layout, placed, fps=fps)
+            # The 2D Transform and the page's pre-hinge Transform3D both
+            # consume this same posed motion, even on otherwise static clips.
+            pose = poses[placed.index]
+            if pose is not None:
+                motion = compose_transforms(pose, motion)
 
             timeline_item = result.timeline_items[position]
             # Framing has to be applied to *every* segment of a slide, not
@@ -690,9 +753,8 @@ class TimelineBuilder:
                 framing,
                 frame_size,
                 placed.track_index,
-                backdrop_sources=self._accumulated_backdrop_sources(
-                    result, placed.index, fps
-                ),
+                backdrop_sources=pile,
+                clip_overhang=clip_overhang,
             )
             if (
                 lead_in_plan is None
@@ -725,9 +787,8 @@ class TimelineBuilder:
                     framing,
                     frame_size,
                     LOWER_TRACK,
-                    backdrop_sources=self._accumulated_backdrop_sources(
-                        result, placed.index, fps
-                    ),
+                    backdrop_sources=pile,
+                    clip_overhang=clip_overhang,
                 )
                 clip_framing = (
                     replace(lower_framing, backdrop_fades=True)
@@ -744,6 +805,22 @@ class TimelineBuilder:
             if apply_comp_spec(timeline_item, spec) is not None:
                 result.comps_applied += 1
 
+            # Each slide has exactly one lower segment. Freeze it once, not
+            # once per later comp; a departing slide must never reappear.
+            if (
+                framing.backdrop == "accumulate"
+                and placed.track_index == LOWER_TRACK
+                and clip_framing is not None
+                and placed.index < len(plans)
+                and _outgoing_stays_in_place(plans[placed.index])
+            ):
+                pile.append((
+                    _normalize_for_resolve(project.items[placed.index].path),
+                    clip_framing.source_width,
+                    clip_framing.source_height,
+                    _final_pose(motion),
+                ))
+
     @staticmethod
     def _framing_for(
         timeline_item: Any,
@@ -751,6 +828,7 @@ class TimelineBuilder:
         frame_size: Tuple[int, int],
         track_index: int,
         backdrop_sources: Sequence[Tuple[Any, ...]] = (),
+        clip_overhang: bool = False,
     ) -> Optional[Framing]:
         """Build the per-clip :class:`Framing`, or ``None`` if it can't be sized.
 
@@ -782,6 +860,7 @@ class TimelineBuilder:
             source_width=source_size[0],
             source_height=source_size[1],
             mode=settings.mode,
+            clip_overhang=clip_overhang,
             backdrop_kind=settings.backdrop if on_lower_track else "none",
             backdrop_color=settings.backdrop_color,
             backdrop_sources=(
@@ -791,68 +870,22 @@ class TimelineBuilder:
             ),
         )
 
-    def _accumulated_backdrop_sources(
-        self, result: BuildResult, slide_index: int, fps: float = DEFAULT_TIMELINE_FPS
-    ) -> List[Tuple[Any, ...]]:
-        """Return the bounded, settled pile visible behind *slide_index*.
-
-        Fusion Loaders rebuild the pile directly from source paths, avoiding
-        rendered snapshots and keeping edits to earlier slides live. Each
-        photo joins at its final displayed pose, and only when its outgoing
-        transition leaves it in place — a photo pushed, peeled or faded away
-        has left the frame, so reappearing in the pile would be a pop.
-        """
-        if self.project.framing.backdrop != "accumulate" or slide_index <= 0:
-            return []
-        plans = result.transition_plans or []
-        sources: List[Tuple[Any, ...]] = []
-        for index in range(slide_index):
-            plan = plans[index] if index < len(plans) else None
-            if not _outgoing_stays_in_place(plan):
-                continue
-            size = _source_size(result.media_items[index])
-            if size is None:
-                continue
-            sources.append(
-                (
-                    _normalize_for_resolve(self.project.items[index].path),
-                    size[0],
-                    size[1],
-                    self._final_pose(index, fps),
-                )
-            )
-        return sources[-ACCUMULATE_MAX_DEPTH:]
-
-    def _final_pose(self, index: int, fps: float) -> Optional[Tuple[Any, ...]]:
-        """Return slide *index*'s last displayed ``(center, size, angle, pivot)``."""
-        motion = self.project.motion_for(index)
-        if motion.is_static():
-            return None
-        slide_frames = seconds_to_frames(
-            self.project.effective_duration(self.project.items[index]), fps
-        )
-        if slide_frames <= 0:
-            return None
-        animation = motion.plan_transform(slide_frames, fps=fps)
-
-        def last(channel):
-            if not channel:
-                return None
-            return max(channel, key=lambda item: int(item[0]))[1]
-
-        return (
-            last(animation.center),
-            last(animation.size),
-            last(animation.angle),
-            last(animation.pivot),
-        )
-
     # -- entry point ------------------------------------------------------- #
 
     def build(self) -> BuildResult:
         """Import the project's media and create a timeline in Resolve."""
         if not self.project.items:
             raise ValueError("SlideshowProject has no items.")
+        has_titles = validate_titles(self.project.items)
+
+        # Reject stale/missing analysis before changing Resolve's media pool.
+        track = None
+        hits: Sequence[float] = ()
+        audio = self.project.audio
+        if audio is not None:
+            track = Soundtrack(audio)
+            if audio.beat_sync_enabled:
+                hits = load_analysis(track).hits(audio.snap_to)
 
         ctx = self.context
         resolve_project = ctx.project
@@ -861,9 +894,14 @@ class TimelineBuilder:
         fps = _timeline_fps(resolve_project)
         media_items = self._import(media_pool)
 
-        if not self.overlap:
+        if (
+            not self.overlap
+            and not has_titles
+            and track is None
+            and self.project.target_total_duration_seconds is None
+        ):
             return self._build_flat(media_pool, media_items, fps)
-        return self._build_overlapping(media_pool, media_items, fps, resolve_project)
+        return self._build_planned(media_pool, media_items, fps, resolve_project, track, hits)
 
 
 def build_slideshow(project: SlideshowProject, **kwargs: Any) -> BuildResult:
@@ -872,7 +910,6 @@ def build_slideshow(project: SlideshowProject, **kwargs: Any) -> BuildResult:
 
 
 __all__ = [
-    "AUTO_FALLBACK_KIND",
     "DEFAULT_TIMELINE_FPS",
     "SEGMENT_BODY",
     "SEGMENT_HEAD",

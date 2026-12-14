@@ -8,6 +8,8 @@ Top-level shape::
 
     SlideshowProject
     ├── name
+    ├── seed: int                         # reproducible Auto choices and poses
+    ├── framing: FramingSettings           # fit, backdrop and stacked prints
     ├── default_item_duration_seconds      # used by items without an override
     ├── default_transition: TransitionChoice
     ├── default_motion: MotionChoice
@@ -26,8 +28,8 @@ A media item carries **both** a transition (how it gives way to the next
 clip) and a motion (animation applied for ~the entire duration of the
 item — Movie-Maker-style pan / zoom). They're independent: an item can
 have a zoom-in motion AND a cross-fade outgoing transition. Motions are
-typically only meaningful for still images; the builder skips them on
-video clips.
+typically only meaningful for still images; Auto skips them on video
+clips, but explicit choices still apply.
 
 Transitions are attached to the *outgoing* edge of each item. Item N's
 ``outgoing_transition`` describes how N transitions into N+1. The last
@@ -71,12 +73,12 @@ from .fusion_comps import TransformAnimation
 #: * Geometry     — ``slide_*`` (new clip slides in over old),
 #:   ``push_*`` (both clips move together), ``zoom_in`` / ``zoom_out``
 #:   (zoom-blur transition — NOT to be confused with the per-clip motion
-#:   of the same name), ``flip``, ``drop``.
+#:   of the same name), ``flip``, ``drop``, ``throw``.
 #: * 3D           — ``page_turn``: the incoming photo rotates in about a
 #:   vertical edge like a page being laid down. ``page_turn_away``: the
 #:   outgoing photo lifts off instead, revealing the next one underneath —
-#:   the only kind that wants the outgoing clip on the upper track. These
-#:   build a Fusion 3D scene rather than a 2D image chain.
+#:   the only kind that wants the outgoing clip on the upper track. The
+#:   slide, zoom, roll, flip-chart and curl variants share this 3D scene.
 TRANSITION_KINDS: frozenset = frozenset({
     "none",
     "auto",
@@ -98,8 +100,14 @@ TRANSITION_KINDS: frozenset = frozenset({
     "zoom_in",    "zoom_out",
     "flip",
     "drop",
+    "throw",
     "page_turn",
     "page_turn_away",
+    "page_turn_slide",
+    "page_turn_zoom",
+    "page_turn_roll",
+    "flip_chart",
+    "page_curl",
 })
 
 
@@ -186,10 +194,10 @@ class TitleSpec:
 
     * ``text``: the text to display.
     * ``position``: ``"top"`` / ``"center"`` / ``"bottom"``.
-    * ``style``: name of the Fusion title template to use. ``"Text+"`` is
-      the safe Resolve baseline; future versions may offer presets.
-    * ``show_for_seconds``: how long to display the title. ``None`` = the
-      entire clip duration.
+    * ``style``: Fusion title template. The builder supports ``"Text+"``.
+    * ``show_for_seconds``: display time from the first frame of the slide.
+      ``None`` means the full slide. A new title replaces the previous one
+      if their slides overlap. Blank text produces no overlay.
     """
 
     text: str
@@ -204,9 +212,11 @@ class TitleSpec:
                     sorted(TITLE_POSITIONS), self.position
                 )
             )
-        if self.show_for_seconds is not None and self.show_for_seconds <= 0:
+        if self.show_for_seconds is not None and (
+            not math.isfinite(self.show_for_seconds) or self.show_for_seconds <= 0
+        ):
             raise ValueError(
-                "TitleSpec.show_for_seconds must be positive, got {0}".format(
+                "TitleSpec.show_for_seconds must be positive and finite, got {0}".format(
                     self.show_for_seconds
                 )
             )
@@ -268,8 +278,8 @@ class MotionChoice:
     without exploding the type system:
 
     * ``kind``: one of :data:`MOTION_KINDS`.
-    * ``direction``: one of :data:`MOTION_DIRECTIONS`. Ignored when
-      ``kind`` is ``"none"`` or ``"auto"``.
+    * ``direction``: one of :data:`MOTION_DIRECTIONS`. Ignored for ``"none"``.
+      Auto picks a direction unless given a non-centre bias.
     * ``zoom_amount``: how much to zoom over the clip's duration, as a
       fraction (``0.15`` = 15%). Used by ``pan`` (slight zoom to mask
       the pan's empty edges) and by ``zoom_in`` / ``zoom_out``.
@@ -351,7 +361,9 @@ class MotionChoice:
         if duration_frames <= 0 or self.kind == "none":
             return TransformAnimation()
 
-        kind = "zoom_in" if self.kind == "auto" else self.kind
+        if self.kind == "auto":
+            raise ValueError("'auto' motion must be resolved by the auto-mix planner first.")
+        kind = self.kind
         duration = max(1, int(duration_frames))
         center = None
         size = None
@@ -474,9 +486,9 @@ class AudioSettings:
                     sorted(SNAP_TARGETS), self.snap_to
                 )
             )
-        if self.tolerance_seconds < 0:
+        if not math.isfinite(self.tolerance_seconds) or self.tolerance_seconds < 0:
             raise ValueError(
-                "AudioSettings.tolerance_seconds must be >= 0, got {0}".format(
+                "AudioSettings.tolerance_seconds must be >= 0 and finite, got {0}".format(
                     self.tolerance_seconds
                 )
             )
@@ -541,8 +553,12 @@ class FramingSettings:
     mode: str = "fit"
     backdrop: str = "none"
     backdrop_color: Tuple[float, float, float] = DEFAULT_BACKDROP_COLOR
+    #: Give every slide a seeded print pose, not just those arriving by throw.
+    stacked: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.stacked, bool):
+            raise ValueError("FramingSettings.stacked must be a boolean.")
         if self.mode not in FRAMING_MODES:
             raise ValueError(
                 "FramingSettings.mode must be one of {0}, got {1!r}".format(
@@ -577,13 +593,14 @@ class FramingSettings:
 
     def is_default(self) -> bool:
         """True when these settings ask for exactly Resolve's own behaviour."""
-        return self.mode == "fit" and self.backdrop == "none"
+        return self.mode == "fit" and self.backdrop == "none" and not self.stacked
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "mode": self.mode,
             "backdrop": self.backdrop,
             "backdrop_color": list(self.backdrop_color),
+            "stacked": self.stacked,
         }
 
     @classmethod
@@ -593,6 +610,7 @@ class FramingSettings:
             mode=str(data.get("mode", "fit")),
             backdrop=str(data.get("backdrop", "none")),
             backdrop_color=tuple(float(c) for c in color),
+            stacked=data.get("stacked", False),
         )
 
 
@@ -610,8 +628,7 @@ class MediaItem:
     * ``title``: optional :class:`TitleSpec` overlay.
     * ``motion``: optional :class:`MotionChoice` per-clip animation
       (Movie-Maker-style pan / zoom). ``None`` means "use the
-      slideshow's default_motion". Builder typically skips motion on
-      video clips even if one is set.
+      slideshow's default_motion". Auto leaves video clips static.
     * ``outgoing_transition``: how this item transitions into the next.
       ``None`` means "use the slideshow's default_transition".
     * ``locked_duration``: when ``True``, bulk-duration adjustment leaves
@@ -726,6 +743,11 @@ class SlideshowProject:
     #: Scaling happens once, in :meth:`motion_for`, so every caller (the
     #: timeline builder, tests, previews) sees the already-scaled motion.
     motion_intensity: float = 1.0
+    seed: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.seed, int) or isinstance(self.seed, bool):
+            raise ValueError("SlideshowProject.seed must be an integer.")
 
     @property
     def soundtrack_path(self) -> Optional[str]:
@@ -750,6 +772,7 @@ class SlideshowProject:
         default_transition: Optional[TransitionChoice] = None,
         default_motion: Optional[MotionChoice] = None,
         motion_intensity: float = 1.0,
+        seed: int = 0,
     ) -> "SlideshowProject":
         return cls(
             name=name,
@@ -766,6 +789,7 @@ class SlideshowProject:
                 else MotionChoice(kind="none")
             ),
             motion_intensity=motion_intensity,
+            seed=seed,
         )
 
     def effective_duration(self, item: MediaItem) -> float:
@@ -837,10 +861,13 @@ class SlideshowProject:
             )
         if (
             self.target_total_duration_seconds is not None
-            and self.target_total_duration_seconds <= 0
+            and (
+                not math.isfinite(self.target_total_duration_seconds)
+                or self.target_total_duration_seconds <= 0
+            )
         ):
             problems.append(
-                "target_total_duration_seconds must be > 0 or None (got {0})".format(
+                "target_total_duration_seconds must be finite and > 0 or None (got {0})".format(
                     self.target_total_duration_seconds
                 )
             )
@@ -859,6 +886,7 @@ class SlideshowProject:
         return {
             "schema_version": PROJECT_SCHEMA_VERSION,
             "name": self.name,
+            "seed": self.seed,
             "default_item_duration_seconds": float(
                 self.default_item_duration_seconds
             ),
@@ -903,6 +931,7 @@ class SlideshowProject:
         items_data = data.get("items") or []
         return cls(
             name=str(data.get("name", "Slideshow")),
+            seed=data.get("seed", 0),
             items=[MediaItem.from_dict(d) for d in items_data],
             default_item_duration_seconds=float(
                 data.get("default_item_duration_seconds", 4.0)

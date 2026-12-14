@@ -36,3 +36,4 @@ desktop.ini
 
 # Audio analysis caches
 *.beatcache.json
+soundtrack.ssc-*.wav

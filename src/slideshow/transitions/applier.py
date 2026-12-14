@@ -146,11 +146,8 @@ def _merge_keyframes(
 def _sample_at(keyframes: Sequence[Any], frame: int) -> Any:
     """Hold-clamped linear interpolation of *keyframes* at *frame*.
 
-    Frames before the first or after the last keyframe hold that
-    keyframe's value rather than extrapolating — every curve this is
-    used on (transition halves and per-segment motion) is built to reach
-    its neutral pose by its own last keyframe, so holding is equivalent
-    to "this source is inactive outside its own time range".
+    Hold either endpoint rather than extrapolating. A resting pose has
+    only one key, so it contributes the same value at every sample.
     """
     ordered = sorted(keyframes, key=lambda kv: int(kv[0]))
     if frame <= int(ordered[0][0]):
@@ -224,6 +221,25 @@ def _compose_channel(
     return result
 
 
+def compose_transforms(
+    first: Optional[TransformAnimation], second: Optional[TransformAnimation]
+) -> Optional[TransformAnimation]:
+    """Combine simultaneous transforms, including a constant resting pose."""
+    if first is None and second is None:
+        return None
+
+    def channel(name):
+        return _compose_channel(name, (getattr(first, name, None), getattr(second, name, None)))
+
+    merged = TransformAnimation(
+        center=channel("center"),
+        size=channel("size"),
+        angle=channel("angle"),
+        pivot=channel("pivot"),
+    )
+    return None if merged.is_empty() else merged
+
+
 def _merge_transforms(
     lead_in: Optional[TransformAnimation],
     lead_out: Optional[TransformAnimation],
@@ -242,25 +258,23 @@ def _merge_transforms(
     (:func:`_compose_channel`), not spliced, or one of the two curves gets
     silently overwritten wherever their keyframes collide.
     """
-    if lead_in is None and lead_out is None and motion is None:
-        return None
+    if lead_in is None and lead_out is None:
+        return compose_transforms(None, motion)
 
     def channel(name):
-        transition_channel = _merge_keyframes(
-            getattr(lead_in, name, None) if lead_in else None,
-            getattr(lead_out, name, None) if lead_out else None,
+        return _merge_keyframes(
+            getattr(lead_in, name, None),
+            getattr(lead_out, name, None),
             lead_out_offset,
         )
-        motion_channel = getattr(motion, name, None) if motion else None
-        return _compose_channel(name, (transition_channel, motion_channel))
 
-    merged = TransformAnimation(
+    transition = TransformAnimation(
         center=channel("center"),
         size=channel("size"),
         angle=channel("angle"),
         pivot=channel("pivot"),
     )
-    return None if merged.is_empty() else merged
+    return compose_transforms(transition, motion)
 
 
 def _merge_page_turns(
@@ -277,20 +291,19 @@ def _merge_page_turns(
     """
     if lead_in is None and lead_out is None:
         return None
-    angle = _merge_keyframes(
-        lead_in.angle if lead_in else None,
-        lead_out.angle if lead_out else None,
-        lead_out_offset,
-    )
-    if not angle:
-        return None
     source = lead_in if lead_in is not None else lead_out
-    return PageTurnAnimation(
-        angle=angle,
+    merged = PageTurnAnimation(
         hinge=source.hinge,
         focal_length=source.focal_length,
         cull_backface=source.cull_backface,
+        **{
+            name: _merge_keyframes(
+                getattr(lead_in, name, None), getattr(lead_out, name, None), lead_out_offset
+            )
+            for name in PageTurnAnimation.CHANNELS
+        },
     )
+    return None if merged.is_empty() else merged
 
 
 # --------------------------------------------------------------------------- #
@@ -327,6 +340,8 @@ class Framing:
     #: (carrying an identical backdrop) shows through; lower-track clips keep
     #: theirs outside every fade so it never dims.
     backdrop_fades: bool = False
+    #: Clip oversized Fill photos before posing them, including pile copies.
+    clip_overhang: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in FRAMING_MODES:
@@ -580,6 +595,7 @@ def build_comp_graph(comp: Any, spec: CompSpec) -> Dict[str, Any]:
                 frame_size=(spec.framing.frame_width, spec.framing.frame_height),
                 source_size=(spec.framing.source_width, spec.framing.source_height),
                 mode=spec.framing.mode,
+                clip_overhang=spec.framing.clip_overhang,
                 backdrop=spec.framing.backdrop_kind,
                 color=spec.framing.backdrop_color,
                 backdrop_sources=spec.framing.backdrop_sources,
@@ -638,6 +654,7 @@ def build_comp_graph(comp: Any, spec: CompSpec) -> Dict[str, Any]:
             frame_size=(spec.framing.frame_width, spec.framing.frame_height),
             source_size=(spec.framing.source_width, spec.framing.source_height),
             mode=spec.framing.mode,
+            clip_overhang=spec.framing.clip_overhang,
             backdrop=spec.framing.backdrop_kind,
             color=spec.framing.backdrop_color,
             backdrop_sources=spec.framing.backdrop_sources,
@@ -885,5 +902,6 @@ __all__ = [
     "apply_composite_mode",
     "build_comp_graph",
     "comp_spec_for_clip",
+    "compose_transforms",
     "merge_clip_plans",
 ]

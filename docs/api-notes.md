@@ -175,6 +175,26 @@ Two consequences worth remembering:
 `segments_for_index(i)` / `clip_for_index(i)`, and `BuildResult.items_for_index(i)`
 / `item_for_index(i)`, to get back to `project.items`.
 
+### Editable Text+ overlays on V3
+
+On Resolve Studio 21, `Timeline.InsertFusionTitleIntoTimeline("Text+")`
+uses V1 on a new timeline. Locking V1 and V2 did not redirect it to V3:
+insertion returned `None`. Instead, insert every title **before** appending
+photos, then call `Timeline.AddTrack("video", {"index": 1})` twice. This
+moves the populated track to V3 and leaves V1/V2 clear for photo placement.
+
+`Timeline.SetMarkInOut(start, start + length - 1, "video")` sets both the
+start and duration for the insertion, including single frames and gaps.
+These marks are **relative** to the timeline start, unlike `recordFrame`
+and `TimelineItem.GetStart()`, which are absolute. Clear the timeline marks
+after insertion. No media pool source is needed for a title.
+
+Load the title's active comp and get its `TextPlus` tool. `SetInput` returns
+`None` even on success. Read back `StyledText`, `Size` and `Center` to check
+the edit. `Center` takes `[x, y]` and reads back as a 1-based table. With
+`Size` 0.06, centered text at Y 0.85, 0.50 and 0.15 rendered near the top,
+middle and bottom respectively in exported UHD frames.
+
 ### Importing stills: one path per `ImportMedia` call
 
 `MediaPool.ImportMedia()` auto-detects image sequences. Given several
@@ -253,6 +273,31 @@ land on whichever timeline the user happened to have open.
 Tracks must also exist before you place onto them: `trackIndex: 2` on a
 timeline with a single video track is not self-creating. Call
 `Timeline.AddTrack("video")` until `GetTrackCount("video")` is high enough.
+
+### A1 soundtrack and timing
+
+`slideshow.audio_analysis.analyze_soundtrack(AudioSettings(...))` runs in
+the sidecar. The versioned JSON contains a SHA-256 of the source file,
+duration, BPM and sorted beat, estimated downbeat and onset times in seconds.
+The builder only reads it when sync is enabled; no audio packages are
+imported to rebuild. `plan_layout` takes the selected `sync_points_seconds`,
+not a file path. After overlap clamping, the full slide budget is the
+requested target plus the overlaps. Each snap trades whole frames between
+the two neighbours so later boundaries and the show end do not drift.
+Motion samples the resulting slide span, not the original duration.
+
+Resolve 20's scripting reference exposes no audio fade setter. For overlong
+music `Soundtrack.playback_path` therefore streams out a persistent PCM WAV
+with a linear fade, keyed by source content and output sample count. The
+builder imports or reuses that WAV and appends the full item with
+`mediaType: 2`, `trackIndex: 1`, `recordFrame: timeline.GetStartFrame()`.
+It creates stereo A1 if necessary. `BuildResult.soundtrack_item` is separate
+from the slide-indexed media and segment-indexed timeline items.
+
+Checked in Resolve at 24 fps with three 2-second stills and two 12-frame
+dissolves: V1 and A1 both spanned frames 0..120 relative to frame 86400;
+the V2 overlaps were 32..44 and 69..81, centred on the cached hits at
+frames 38 and 75. The 48 kHz WAV had 240,000 sample frames.
 
 ### Fusion tools used by the transition applier
 
@@ -470,15 +515,15 @@ A `Renderer3D` feeding `MediaOut1` **does** render correctly inside a Resolve ti
 There is **no native page-turn or page-fold tool** in either Fusion or ResolveFX. `fusion.GetRegList(fusion.CT_Tool)` returns 395 tools on Resolve Studio 20.3.3 and none of them match `Page` or `Turn`, so a page turn has to be assembled from the 3D primitives. The graph we use is:
 
 ```
-MediaIn1 ─► Shape3D ─► Transform3D ─► Merge3D ─► Renderer3D ─► MediaOut1
-           (material)   (rotate Y)      ▲
-                                    Camera3D
+Photo ─► Shape3D ─► [Bender3D] ─► Transform3D ─► Transform3D ─► Merge3D ─► Renderer3D ─► MediaOut1
+                        curl        motion          turn           ▲
+                                                                Camera3D
 ```
 
 Two scale traps, and both fail *silently* — the render succeeds, it is just the wrong size, which on a timeline looks like a mis-timed cut rather than a broken comp:
 
 - **The plane is ~1 world unit, not pixels/100.** `Shape3D`'s `SurfacePlaneInputs.Width` / `.Height` both default to `1.0`. `ImagePlane3D` behaves the same way but hides those inputs (it derives its size from the image and gives you no way to read it back), which is why we use `Shape3D`. Assuming pixels/100 puts the camera ~20× too far away and renders a postage stamp.
-- **`Renderer3D` defaults `Width`/`Height` to the *source* image resolution**, not the timeline format. That happens to be what the rest of our pipeline wants — Resolve fits the comp output to the timeline afterwards, exactly as it does for the 2D path — so read it back rather than overriding it. But it means the plane's aspect must be derived from the renderer, not assumed 16:9; a portrait JPG renders 1536×2048.
+- **`Renderer3D` defaults `Width`/`Height` to the *source* image resolution**, not the timeline format. With framing enabled, use the same frame-sized transparent photo canvas as the adjacent 2D segment and set the renderer to the timeline size. The backdrop stays outside the scene. Without framing, read back the renderer's size. In either case derive the plane aspect from the renderer, not an assumed 16:9.
 
 Set `SurfacePlaneInputs.SizeLock = 0` **before** writing Width and Height, or they move together.
 
@@ -496,11 +541,19 @@ Other 3D notes:
 - Rotating about Y with the pivot on a vertical edge gives a door-style swing. A point at pivot-relative `x` lands at `z' = -x·sin(θ)`, and the camera is at `+Z`, so **the sign that lifts the free edge toward the camera depends on which edge the hinge is**: a right hinge puts the free edge at negative `x` and wants a *positive* angle, a left hinge puts it at positive `x` and wants a *negative* one. Give both the same raw angle and one of them sinks into the screen instead of lifting off it. `PageTurn.plan` negates the angle for a left hinge so that "positive tips the free edge toward the camera" is true of the *free edge*, whichever side it is on.
 - Scene geometry is wired with `SceneInput` / `SceneInput1` / `SceneInput2`, not `Input`; the image goes into `Shape3D.MaterialInput`.
 - The angle must rest at **exactly 0.0 on the final frame**. The next frame is a different timeline clip showing the untouched photo, so any residual rotation reads as a jump.
-- Two transitions use this graph, differing only in which slide moves: `page_turn` rotates the **incoming** photo in (hinged right), and `page_turn_away` rotates the **outgoing** photo out (hinged left, so the free right edge lifts and sweeps left over the spine). The latter is the only transition that needs the outgoing clip on the upper track — see *The split-track layout* above.
+- `page_turn` rotates the **incoming** photo in (hinged right), and `page_turn_away` rotates the **outgoing** photo out (hinged left, so the free right edge lifts and sweeps left over the spine). The latter is the only page turn that requests the outgoing clip on the upper track — see *The split-track layout* above.
+
+#### Page-turn variations
+
+The first `Transform3D` carries the photograph's own motion. The second carries the hinge, plus any extra movement during the overlap. `page_turn_slide` translates X and Y in fractions of the frame, `page_turn_zoom` moves toward the camera on Z, and `page_turn_roll` rotates slightly about Z. These channels return to zero at both endpoints; they don't set a resting pose. Mirroring reverses **every** page channel around the last visible frame (`duration_frames - 1`), before shifting the keys into the outgoing clip.
+
+`flip_chart` uses `Pivot.Y` and `Rotate.X` instead of `Pivot.X` and `Rotate.Y`. The top hinge (`+height/2`) needs a negative X rotation to lift the free bottom edge toward the camera. Set `params["hinge"]` to `"bottom"` for the opposite swing. Use **height** in place of width in the camera and entry calculations below. For any hinge, camera clearance includes motion scale, tilt, pan and forward travel, but the entry angle uses the actual hinge-to-opposite-edge span.
+
+`page_curl` alone inserts `Bender3D` between the plane and the motion transform. In Resolve 21.0.3, `SceneInput` accepts the plane, `Bender` defaults to `Bend`, `Amount` accepts a spline, and `Angle` selects the bend direction rather than its strength. The width mesh uses 32 subdivisions instead of the default 10. Lighting stays disabled, including while the page is curved.
 
 #### Page width, camera clearance and the entry angle
 
-The page is sized to the photo, so its width in world units is the photo's aspect over the frame's: a 3:4 portrait is 0.75 wide, a 4:3 landscape 1.333, a native 16:9 photo (or anything under fill/crop framing) exactly 1.778. Two things follow from that width, and both bite hardest exactly where you want the feature to work.
+The unit-height plane is sized to the render canvas: a 3:4 canvas is 0.75 wide, a 4:3 canvas 1.333, and a 16:9 canvas 1.778. Two things follow from that width, and both bite hardest exactly where you want the feature to work.
 
 **The page must clear the camera.** Rotation about Y maps `x` into `z` and leaves `y` alone, so the free edge reaches `plane_width` toward the camera at 90° — the *width*, not the corner distance. At 18mm the camera sits at 1.515. A 4:3 photo (1.333) squeaks through with 13% to spare, which is why letterboxed landscape turns look fine. A frame-filling page at 1.778 does **not**: it sweeps through the lens and out behind it, and the render collapses into a smear with no fold at all. Verified — a page turn built from 16:9 sources was unwatchable.
 
@@ -581,9 +634,27 @@ Two consequences that are easy to get wrong:
   bars keep showing whatever is on the track underneath. Any real backdrop
   feature (issue #13) therefore has to make the comp frame-sized first.
 * `Renderer3D` defaults its `Width`/`Height` to the *source* resolution for
-  the same reason, which is why `build_page_turn_graph` reads them back
-  instead of assuming 16:9 — and why a photo's own aspect currently decides
-  where the page-turn hinge lands.
+  the same reason. `build_page_turn_graph` overrides them when given a
+  frame-sized canvas so that turns and adjoining body segments line up.
+
+## Fill needs a real crop before posing a print
+
+In Resolve 21.0.3, a frame-sized Fusion `Merge` still retains pixels outside
+its canvas. A downstream 2D `Transform` can expose them when shrinking or
+rotating a Fill photo; the 3D page texture cannot. The photo then changes
+shape at the track cut even with identical transform values. For posed Fill
+shows, insert `Crop` after an oversized `BetterResize` and before the canvas
+merge, with `KeepCentered = 1` and `XSize` / `YSize` set to the frame size.
+Do the same for each oversized Accumulate copy. Check actual frames with
+`Project.ExportCurrentFrameAsStill` on both sides of the cut, not just spline
+readbacks.
+
+At a peel, a newly exposed print may extend beyond the edges of the still-flat
+page above it. Fade in that lower photo as the page starts lifting, keeping
+the pile underneath opaque. Conversely, when a posed page lands, fade out
+the old lower photo by the last visible overlap frame so its exposed corners
+do not vanish at the body cut. Skip that fade for Accumulate: the old print
+stays visible in the pile.
 
 ## `Loader` works inside Resolve and reports source dimensions
 

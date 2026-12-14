@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import os
 import sys
-from unittest.mock import MagicMock
+import wave
+from unittest.mock import MagicMock, call as mock_call
 
 import pytest
 
@@ -19,6 +20,7 @@ if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
 from slideshow import timeline_builder as tb
+from slideshow import audio_analysis
 from slideshow.layout import (
     LOWER_TRACK,
     PlacedClip,
@@ -27,10 +29,12 @@ from slideshow.layout import (
     TimelineLayout,
 )
 from slideshow.project_model import (
+    AudioSettings,
     FramingSettings,
     MediaItem,
     MotionChoice,
     SlideshowProject,
+    TitleSpec,
     TransitionChoice,
 )
 from slideshow.resolve_bridge import ResolveContext
@@ -194,9 +198,11 @@ def test_motion_is_sliced_with_interpolated_values_for_each_segment():
         index=1,
         track_index=1,
         record_frame=96,
-        length_frames=72,
+        length_frames=68,
         segment=SEGMENT_BODY,
     )
+    # The fitted slide is four frames shorter than the project default.
+    layout.clips = [head, body]
 
     head_motion = tb.TimelineBuilder._motion_for_segment(
         project, layout, head, fps=24.0
@@ -210,7 +216,8 @@ def test_motion_is_sliced_with_interpolated_values_for_each_segment():
     assert head_motion.center[0][0] == 0
     assert head_motion.center[-1][0] == 24
     assert body_motion.center[0][0] == 0
-    assert body_motion.center[-1][0] == 72
+    assert body_motion.center[-1][0] == 68
+    assert head_motion.center[-1][1] == body_motion.center[0][1]
     assert head_motion.center[0][1][0] > body_motion.center[0][1][0] > 0.5
     assert body_motion.center[-1][1] == pytest.approx((0.5, 0.5))
 
@@ -425,6 +432,59 @@ def test_overlapping_build_offsets_record_frames_by_timeline_start():
     ]
 
 
+@pytest.fixture
+def music_path(tmp_path):
+    path = tmp_path / "music.wav"
+    with wave.open(str(path), "wb") as music:
+        music.setparams((1, 2, 8000, 0, "NONE", ""))
+        music.writeframes(b"\0\0" * 32000)
+    return path
+
+
+def test_cached_music_drives_video_placement_and_has_its_own_a1_item(music_path, monkeypatch):
+    ctx, _, mp, _, timeline = _wire_mock_context()
+    timeline.GetStartFrame.return_value = 86400
+    timeline.GetTrackCount.side_effect = lambda kind: 2 if kind == "video" else 0
+    _serve_one_at_a_time(mp, _mock_media(["a.jpg", "b.jpg", "music.wav"]))
+    project = _overlap_project(2)
+    project.audio = AudioSettings(str(music_path), beat_sync_enabled=True, snap_to="onset")
+    with pytest.raises(ValueError, match="Cannot read beat cache"):
+        tb.TimelineBuilder(project, context=ctx).build()
+    mp.ImportMedia.assert_not_called()
+    mp.CreateEmptyTimeline.assert_not_called()
+    analysis = audio_analysis.AudioAnalysis(4, 120, [3.5], [3.5], [3.25])
+    monkeypatch.setattr(audio_analysis, "_analyze", lambda track: analysis)
+    audio_analysis.analyze_soundtrack(project.audio)
+    monkeypatch.setattr(audio_analysis, "_analyze", lambda track: pytest.fail("reanalyzed"))
+    result = tb.TimelineBuilder(project, context=ctx).build()
+    infos = [call.args[0][0] for call in mp.AppendToTimeline.call_args_list]
+    assert [i["recordFrame"] for i in infos[:-1]] == [86400, 86466, 86490]
+    assert result.layout.total_frames == 168
+    timeline.AddTrack.assert_called_once_with("audio", "stereo")
+    assert infos[-1] == {
+        "mediaPoolItem": mp._served[2], "mediaType": 2, "trackIndex": 1, "recordFrame": 86400
+    }
+    assert mp.ImportMedia.call_args.args[0] == [music_path.as_posix()]
+    assert result.soundtrack_item is not None
+    assert result.media_items == mp._served[:2]
+    assert len(result.timeline_items) == len(result.layout.clips) == 3
+    mp._served[2].ClearMarkInOut.assert_not_called()
+
+
+def test_flat_build_fades_music_to_fitted_length_without_beat_cache(music_path):
+    ctx, _, mp, _, timeline = _wire_mock_context()
+    _serve_one_at_a_time(mp, _mock_media(["a.jpg", "b.jpg", "music.wav"]))
+    project = _overlap_project(2)
+    project.soundtrack_path = str(music_path)
+    project.target_total_duration_seconds = 3
+    result = tb.TimelineBuilder(project, context=ctx, overlap=False).build()
+    assert [clip.length_frames for clip in result.layout.clips] == [36, 36]
+    timeline.AddTrack.assert_not_called()
+    with wave.open(mp.ImportMedia.call_args.args[0][0], "rb") as faded:
+        assert faded.getnframes() == 24000
+    assert mp.AppendToTimeline.call_args.args[0][0]["mediaType"] == 2
+
+
 def test_overlapping_build_tolerates_unreadable_start_frame():
     ctx, project, mp, _new, timeline = _wire_mock_context()
     timeline.GetStartFrame.side_effect = RuntimeError("nope")
@@ -450,14 +510,113 @@ def test_no_extra_track_when_every_transition_is_a_cut():
     ctx, project, mp, _new, timeline = _wire_mock_context()
     _serve_one_at_a_time(mp, _mock_media(["s0.jpg", "s1.jpg"]))
 
-    result = tb.TimelineBuilder(
-        _overlap_project(2, kind="none", frames=0), context=ctx
-    ).build()
+    proj = _overlap_project(2, kind="none", frames=0)
+    proj.items[0].title = TitleSpec("  ")
+    result = tb.TimelineBuilder(proj, context=ctx).build()
 
     timeline.AddTrack.assert_not_called()
+    timeline.InsertFusionTitleIntoTimeline.assert_not_called()
     infos = [call.args[0][0] for call in mp.AppendToTimeline.call_args_list]
     assert [i["trackIndex"] for i in infos] == [1, 1]
     assert result.comps_applied == 0
+
+
+def _text_plus_item(start, duration):
+    item = MagicMock()
+    item.GetStart.return_value = start
+    item.GetDuration.return_value = duration
+    item.GetTrackTypeAndIndex.return_value = ["video", 3]
+    item.GetFusionCompNameList.return_value = ["Composition 1"]
+    comp = item.LoadFusionCompByName.return_value
+    tool = MagicMock()
+    comp.GetToolList.return_value = {1: tool}
+    inputs = {}
+
+    def set_input(key, value):
+        # Fusion reads a point back as a 1-based table, not a Python list.
+        inputs[key] = dict(enumerate(value, 1)) if key == "Center" else value
+
+    tool.SetInput.side_effect = set_input
+    tool.GetInput.side_effect = inputs.get
+    return item, inputs
+
+
+@pytest.mark.parametrize("overlap, second_start", [(True, 72), (False, 96)])
+def test_text_plus_overlays_use_relative_marks_and_leave_photo_items_aligned(
+    overlap, second_start
+):
+    ctx, _, mp, _, timeline = _wire_mock_context()
+    _serve_one_at_a_time(mp, _mock_media(["s0.jpg", "s1.jpg", "s2.jpg"]))
+    proj = _overlap_project()
+    proj.items[0].title = TitleSpec("Top", position="top", show_for_seconds=0.001)
+    proj.items[1] = MediaItem(path=proj.items[1].path, title_text="Center")
+    proj.items[2].title = TitleSpec("Bottom", position="bottom")
+    timeline.GetStartFrame.return_value = 86400
+    top, top_inputs = _text_plus_item(86400, 1)
+    middle, middle_inputs = _text_plus_item(86400 + second_start, second_start)
+    bottom, bottom_inputs = _text_plus_item(86400 + 2 * second_start, 96)
+    timeline.InsertFusionTitleIntoTimeline.side_effect = [top, middle, bottom]
+
+    def insert_track(track_type, options):
+        assert timeline.InsertFusionTitleIntoTimeline.call_count == 3
+        mp.AppendToTimeline.assert_not_called()
+        return True
+
+    timeline.AddTrack.side_effect = insert_track
+    result = tb.TimelineBuilder(proj, context=ctx, overlap=overlap).build()
+
+    assert timeline.SetMarkInOut.call_args_list == [
+        mock_call(0, 0, "video"),
+        mock_call(second_start, 2 * second_start - 1, "video"),
+        mock_call(2 * second_start, 2 * second_start + 95, "video"),
+    ]
+    assert timeline.InsertFusionTitleIntoTimeline.call_args_list == [mock_call("Text+")] * 3
+    assert timeline.AddTrack.call_args_list == [mock_call("video", {"index": 1})] * 2
+    assert result.title_items == [top, middle, bottom]
+    inputs = [top_inputs, middle_inputs, bottom_inputs]
+    assert [(v["StyledText"], v["Center"]) for v in inputs] == [
+        ("Top", {1: 0.5, 2: 0.85}),
+        ("Center", {1: 0.5, 2: 0.5}),
+        ("Bottom", {1: 0.5, 2: 0.15}),
+    ]
+    assert len(result.timeline_items) == len(result.layout.clips) == (5 if overlap else 3)
+    assert len(result.transition_plans) == (2 if overlap else 0)
+    assert result.comps_applied == (2 if overlap else 0)
+    assert result.item_for_index(1) is result.timeline_items[1]
+
+
+def test_unsupported_title_style_fails_before_import():
+    ctx, _, mp, _, _ = _wire_mock_context()
+    proj = _overlap_project(1)
+    proj.items[0].title = TitleSpec("Caption", style="Other preset")
+
+    with pytest.raises(ValueError, match="Other preset"):
+        tb.TimelineBuilder(proj, context=ctx).build()
+    mp.ImportMedia.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["insertion", "duration", "text", "track"])
+def test_failed_title_placement_clears_marks_and_stops_before_photo_appends(failure):
+    ctx, _, mp, _, timeline = _wire_mock_context()
+    _serve_one_at_a_time(mp, _mock_media(["s0.jpg"]))
+    proj = _overlap_project(1)
+    proj.items[0].title = TitleSpec("Caption")
+    item, _ = _text_plus_item(0, 96)
+    if failure == "insertion":
+        item = None
+    elif failure == "duration":
+        item.GetDuration.return_value = 120
+    elif failure == "text":
+        comp = item.LoadFusionCompByName.return_value
+        comp.GetToolList.return_value[1].SetInput.side_effect = None
+    else:
+        item.GetTrackTypeAndIndex.return_value = ["video", 1]
+    timeline.InsertFusionTitleIntoTimeline.return_value = item
+
+    with pytest.raises(RuntimeError, match="(?i)title|Text\\+"):
+        tb.TimelineBuilder(proj, context=ctx).build()
+    timeline.ClearMarkInOut.assert_called_once_with("video")
+    mp.AppendToTimeline.assert_not_called()
 
 
 def test_transitions_are_applied_to_every_touched_clip():
@@ -511,15 +670,36 @@ def test_apply_transitions_can_be_disabled():
         item.LoadFusionCompByName.assert_not_called()
 
 
-def test_auto_transitions_fall_back_to_a_concrete_kind():
-    ctx, project, mp, _new, _tl = _wire_mock_context()
-    _serve_one_at_a_time(mp, _mock_media(["s0.jpg", "s1.jpg"]))
+@pytest.fixture
+def applied_specs(monkeypatch):
+    specs = {}
+    apply = tb.apply_comp_spec
 
-    result = tb.TimelineBuilder(
-        _overlap_project(2, kind="auto"), context=ctx
-    ).build()
+    def capture(item, spec):
+        specs[item] = spec
+        return apply(item, spec)
 
-    assert result.transition_plans[0].kind == tb.AUTO_FALLBACK_KIND
+    monkeypatch.setattr(tb, "apply_comp_spec", capture)
+    return specs
+
+
+def test_auto_respects_video_metadata_even_without_a_source_length_cap(applied_specs):
+    ctx, _, mp, _, _ = _wire_mock_context()
+    _serve_one_at_a_time(mp, [
+        _media_with_properties({"Type": "Still"}),
+        _media_with_properties({"Type": "Video + Audio"}),
+    ])
+    project = _overlap_project(2, kind="auto")
+    project.seed = 42  # Push on stills, quieter on video despite the .jpg path.
+    project.default_motion = MotionChoice(kind="auto")
+
+    result = tb.TimelineBuilder(project, context=ctx, respect_source_length=False).build()
+
+    assert result.transition_plans[0].kind in {
+        "fade", "dissolve", "blur_dissolve", "fade_through_gray",
+    }
+    assert applied_specs[result.item_for_index(0)].motion is not None
+    assert applied_specs[result.item_for_index(1)].motion is None
 
 
 def test_build_raises_when_append_places_nothing():
@@ -617,7 +797,7 @@ def test_source_length_check_can_be_disabled():
 def test_unreadable_clip_properties_are_treated_as_unbounded():
     broken = MagicMock()
     broken.GetClipProperty.side_effect = Exception("PyRemoteObject says no")
-    assert tb._source_frame_count(broken) is None
+    assert tb._source_frame_count(broken, tb._media_type(broken)) is None
 
 
 # --------------------------------------------------------------------------- #
@@ -692,18 +872,73 @@ def test_v1_stays_gapless_when_sides_are_mixed():
     assert (middle.lead_in_frames, middle.lead_out_frames) == (24, 24)
 
 
-def test_auto_is_resolved_before_the_layout_decides_which_side_to_lift():
-    ctx, project, mp, _new, _tl = _wire_mock_context()
-    _serve_one_at_a_time(mp, _mock_media(["s0.jpg", "s1.jpg"]))
+def _build_framed(project, *, titles=()):
+    ctx, settings, mp, _, timeline = _wire_mock_context()
+    timeline.InsertFusionTitleIntoTimeline.side_effect = titles
+    settings.GetSetting.side_effect = {
+        "timelineFrameRate": "24",
+        "timelineResolutionWidth": "1920",
+        "timelineResolutionHeight": "1080",
+    }.get
+    media = [
+        _media_with_properties({
+            "Type": "Still", "Resolution": "1536x2048" if i % 2 else "2048x1536",
+        })
+        for i in range(len(project.items))
+    ]
+    if project.audio is not None:
+        media.append(_media_with_properties({"Type": "Audio"}))
+    _serve_one_at_a_time(mp, media)
 
-    # AUTO_FALLBACK_KIND is an ordinary incoming-on-top transition, so an
-    # auto boundary must produce a head, never a tail.
-    result = tb.TimelineBuilder(
-        _overlap_project(count=2, kind="auto", frames=24), context=ctx
-    ).build()
+    def append(infos):
+        item = MagicMock()
+        item.GetMediaPoolItem.return_value = infos[0]["mediaPoolItem"]
+        return [item]
 
-    assert [c.segment for c in result.layout.clips].count(tb.SEGMENT_TAIL) == 0
-    assert [c.segment for c in result.layout.clips].count(tb.SEGMENT_HEAD) == 1
+    mp.AppendToTimeline.side_effect = append
+    return tb.TimelineBuilder(project, context=ctx).build()
+
+
+def test_auto_mix_drives_duration_layering_split_motion_and_accumulated_pose(
+    applied_specs, music_path, monkeypatch
+):
+    project = _overlap_project(kind="auto", frames=None)
+    project.seed = 14  # A dissolve followed by a page peel; different duration caps.
+    project.default_item_duration_seconds = 12
+    project.default_motion = MotionChoice(kind="auto")
+    project.framing = FramingSettings(backdrop="accumulate", stacked=True)
+    project.target_total_duration_seconds = 10.5
+    project.audio = AudioSettings(str(music_path), beat_sync_enabled=True)
+    analysis = audio_analysis.AudioAnalysis(4, 120, [3.75], [], [])
+    monkeypatch.setattr(audio_analysis, "_analyze", lambda track: analysis)
+    audio_analysis.analyze_soundtrack(project.audio)
+    project.items[1].title = TitleSpec("Middle")
+    saved = project.to_json()
+    # Fit to 120 frames each, then snap the dissolve centre from 96 to 90.
+    # The title now starts six frames earlier and spans head, body and peel.
+    title, _ = _text_plus_item(start=66, duration=126)
+    result = _build_framed(project, titles=[title])
+
+    assert project.to_json() == saved
+    assert result.layout.total_frames == 252
+    assert result.title_items == [title]
+    expected = [("dissolve", 48), ("page_turn_away", 60)]
+    assert [(t.kind, t.duration_frames) for t in result.layout.transitions] == expected
+    assert [(p.kind, p.duration_frames) for p in result.transition_plans] == expected
+    assert result.transition_plans[1].outgoing.page_turn is not None
+    assert [c.segment for c in result.layout.segments_for_index(1)] == [
+        tb.SEGMENT_HEAD, tb.SEGMENT_BODY, tb.SEGMENT_TAIL,
+    ]
+    head, body, tail = [applied_specs[item] for item in result.items_for_index(1)]
+    assert head.motion.size[-1][1] == body.motion.size[0][1]
+    assert body.motion.size[-1][1] == tail.motion.size[0][1]
+    assert head.motion.angle == body.motion.angle == tail.motion.angle
+    assert tail.page_turn is not None
+    first = applied_specs[result.item_for_index(0)].motion
+    assert first.size[-1][0] == 114
+    assert first.size[0][1] == pytest.approx(first.size[-1][1] * 1.15)  # Full zoom out.
+    (source,) = body.framing.backdrop_sources
+    assert source[3] == (first.center[-1][1], first.size[-1][1], first.angle[-1][1], None)
 
 
 # --------------------------------------------------------------------------- #
@@ -825,24 +1060,100 @@ class TestSourceSize:
         assert tb._source_size(mpi) is None
 
 
+def test_posed_page_landing_fades_the_old_print_before_the_fitted_body_cut(applied_specs):
+    project = _overlap_project(2, kind="page_turn_roll", frames=12)
+    project.framing = FramingSettings(mode="fill", stacked=True, backdrop="solid")
+    project.target_total_duration_seconds = 4.5
+    result = _build_framed(project)
+
+    outgoing, page, body = [applied_specs[item] for item in result.timeline_items]
+    # The first slide fits to 60 frames. Its corners must be gone on frame 59,
+    # while the arriving page is still on V2, with the solid background intact.
+    assert outgoing.blend == [(55, 1.0), (59, 0.0)]
+    assert not outgoing.framing.backdrop_fades
+    assert page.page_turn.roll[-1] == (11, 0.0)
+    assert body.blend is None
+
+
+def test_throw_lands_on_the_same_print_in_the_body_page_turn_and_pile(applied_specs):
+    project = _overlap_project(4, kind="throw", frames=12)
+    project.framing = FramingSettings(mode="fill", stacked=True, backdrop="accumulate")
+    project.items[1].outgoing_transition = TransitionChoice("page_turn_roll", 12)
+    project.items[2].outgoing_transition = TransitionChoice("page_turn_away", 12)
+    result = _build_framed(project)
+
+    assert result.layout.track_count == 2
+    first, thrown, body, page, flat, peel, last = [
+        applied_specs[item] for item in result.timeline_items
+    ]
+    assert first.framing.backdrop_sources == ()
+    assert thrown.framing.backdrop_kind == "none"
+    assert thrown.transform.center[-1] == (11, body.transform.center[0][1])
+    assert thrown.transform.angle[-1] == (11, body.transform.angle[0][1])
+    assert thrown.transform.size == body.transform.size
+    assert body.transform.center[0][1] != (0.5, 0.5)
+    assert body.transform.angle[0][1] != 0
+    assert 0 < body.transform.size[0][1] < 1
+
+    assert page.page_turn and peel.page_turn
+    assert page.page_turn.roll[-1] == (11, 0.0)
+    assert body.blend is None  # Accumulate keeps this print beneath the landing page.
+    assert all(s.framing.clip_overhang for s in (thrown, body, page, flat, peel, last))
+    for name in ("center", "size", "angle"):
+        expected = getattr(flat.transform, name)
+        assert getattr(page.motion, name) == getattr(peel.motion, name) == expected
+    assert flat.framing.backdrop_sources[-1][3] == (
+        body.transform.center[0][1], body.transform.size[0][1], body.transform.angle[0][1], None,
+    )
+    # The peeled print has left the table; it must not pop back underneath.
+    assert last.framing.backdrop_sources == flat.framing.backdrop_sources
+    # The next print's exposed corners must not pop in on the first flat frame.
+    assert last.blend[0] == (0, 0.0)
+    assert 0 < last.blend[-1][0] < peel.length_frames and last.blend[-1][1] == 1.0
+    assert not last.framing.backdrop_fades
+
+
+def test_throw_opts_in_only_the_arriving_print_and_keeps_its_motion(applied_specs):
+    project = _overlap_project(kind="none")
+    project.items[1].outgoing_transition = TransitionChoice("throw", 12)
+    project.items[2].motion = MotionChoice("zoom_in", "left", zoom_amount=0.2, rotation_degrees=4)
+    result = _build_framed(project)
+    assert result.comps_applied == 2  # Only the thrown slide's head and body.
+    head, body = [applied_specs[item] for item in result.items_for_index(2)]
+    assert head.transform.center[0][1][0] < -0.5
+    for name in ("center", "size", "angle"):
+        assert getattr(head.transform, name)[-1][1] == getattr(body.transform, name)[0][1]
+
+    # The same seed, with stacking on and no transitions or motion, must
+    # recover the exact underlying pose independently of the split.
+    saved = SlideshowProject.from_json(project.to_json())
+    saved.framing.stacked = True
+    saved.items[1].outgoing_transition = None
+    saved.items[2].motion = None
+    replay = _build_framed(saved)
+    pose = applied_specs[replay.item_for_index(2)].transform
+    assert pose.angle != applied_specs[replay.item_for_index(1)].transform.angle
+    x, y = pose.center[0][1]
+    assert body.transform.center[-1][1] == pytest.approx((x + 0.1, y))
+    assert body.transform.size[-1][1] == pytest.approx(pose.size[0][1] * 1.2)
+    assert head.transform.angle[0][1] == pytest.approx(
+        result.transition_plans[1].incoming.transform.angle[0][1] + pose.angle[0][1] + 4
+    )
+    assert body.transform.angle[-1][1] == pose.angle[0][1]
+    saved.seed += 1
+    assert tb._resting_poses(saved, [None, None], (1920, 1080))[2].angle != pose.angle
+
+
 class TestAccumulatedBackdropSources:
-    def test_uses_only_prior_photos_and_caps_depth(self):
+    def test_uses_only_prior_photos_and_caps_depth(self, applied_specs):
         count = tb.ACCUMULATE_MAX_DEPTH + 3
         project = SlideshowProject.from_paths(
-            [r"D:\photos\{0}.jpg".format(index) for index in range(count)]
+            [r"D:\photos\{0}.jpg".format(index) for index in range(count)],
+            default_transition=TransitionChoice("none"),
         )
         project.framing = FramingSettings(backdrop="accumulate")
-        media_items = []
-        for index in range(count):
-            item = MagicMock()
-            item.GetClipProperty.return_value = (
-                "2048x1536" if index % 2 == 0 else "1536x2048"
-            )
-            media_items.append(item)
-
-        sources = tb.TimelineBuilder(project)._accumulated_backdrop_sources(
-            tb.BuildResult(media_items=media_items), count - 1
-        )
+        result = _build_framed(project)
+        sources = applied_specs[result.item_for_index(count - 1)].framing.backdrop_sources
 
         assert len(sources) == tb.ACCUMULATE_MAX_DEPTH
         assert sources[0][0].endswith("/2.jpg")
@@ -850,64 +1161,21 @@ class TestAccumulatedBackdropSources:
         assert sources[-1][1:3] == (1536, 2048)
         assert sources[-1][3] is None  # static slide: settles at identity
 
-    @staticmethod
-    def _media(count):
-        items = []
-        for _ in range(count):
-            item = MagicMock()
-            item.GetClipProperty.return_value = "1920x1080"
-            items.append(item)
-        return items
-
-    def test_photos_whose_outgoing_transition_moves_them_are_left_out(self):
+    def test_only_settled_photos_join_the_pile_at_their_final_motion_pose(self, applied_specs):
         # A pushed or peeled photo has left the frame; reappearing in the
         # pile at the seam would be a pop.
-        from slideshow.transitions import plan_transition
-        from slideshow.project_model import TransitionChoice
-
-        project = SlideshowProject.from_paths(
-            [r"D:\photos\{0}.jpg".format(index) for index in range(3)]
-        )
+        project = _overlap_project()
         project.framing = FramingSettings(backdrop="accumulate")
-        plans = [
-            plan_transition(TransitionChoice(kind="push_left", duration_frames=12)),
-            plan_transition(TransitionChoice(kind="dissolve", duration_frames=12)),
-        ]
-
-        sources = tb.TimelineBuilder(project)._accumulated_backdrop_sources(
-            tb.BuildResult(media_items=self._media(3), transition_plans=plans), 2
-        )
-
-        assert [source[0][-5:] for source in sources] == ["1.jpg"]
-
-    def test_photo_settles_at_its_final_motion_pose(self):
-        from slideshow.project_model import MotionChoice
-
-        project = SlideshowProject.from_paths([r"D:\photos\a.jpg", r"D:\photos\b.jpg"])
-        project.framing = FramingSettings(backdrop="accumulate")
-        project.items[0].motion = MotionChoice(
+        project.items[0].outgoing_transition = TransitionChoice("push_left", 12)
+        project.items[1].motion = MotionChoice(
             kind="zoom_in", direction="center", zoom_amount=0.2, rotation_degrees=4.0
         )
-        builder = tb.TimelineBuilder(project)
-        full = project.motion_for(0).plan_transform(
-            tb.seconds_to_frames(project.effective_duration(project.items[0]), 24.0),
-            fps=24.0,
-        )
-
-        (source,) = builder._accumulated_backdrop_sources(
-            tb.BuildResult(media_items=self._media(2)), 1, fps=24.0
-        )
-
-        center, size, angle, _pivot = source[3]
-        assert size == max(full.size, key=lambda item: item[0])[1]
-        assert angle == max(full.angle, key=lambda item: item[0])[1]
-        assert size != 1.0
-
-    def test_non_accumulate_projects_do_not_build_loader_sources(self):
-        project = SlideshowProject.from_paths([r"D:\photos\one.jpg"])
-        assert tb.TimelineBuilder(project)._accumulated_backdrop_sources(
-            tb.BuildResult(media_items=[MagicMock()]), 0
-        ) == []
+        result = _build_framed(project)
+        head, body = [applied_specs[item] for item in result.items_for_index(2)]
+        assert head.framing.backdrop_sources == body.framing.backdrop_sources
+        (source,) = body.framing.backdrop_sources
+        assert source[0].endswith("/s1.jpg")
+        assert source[3] == (None, 1.2, 0.0, None)
 
 
 class TestTimelineFrameSize:

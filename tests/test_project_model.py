@@ -59,7 +59,7 @@ class TestTransitionChoice:
             "blur_through_black", "pixelate", "smooth_cut",
             "slide_left", "slide_right", "slide_top", "slide_bottom",
             "push_left", "push_right", "push_top", "push_bottom",
-            "zoom_in", "zoom_out", "flip", "drop",
+            "zoom_in", "zoom_out", "flip", "drop", "throw",
         ],
     )
     def test_all_documented_kinds_accepted(self, kind):
@@ -137,11 +137,10 @@ class TestTitleSpec:
         with pytest.raises(ValueError, match="position must be one of"):
             TitleSpec(text="x", position="diagonal")
 
-    def test_rejects_non_positive_duration(self):
+    @pytest.mark.parametrize("seconds", [0, -2, float("inf"), float("nan")])
+    def test_rejects_invalid_duration(self, seconds):
         with pytest.raises(ValueError, match="show_for_seconds must be positive"):
-            TitleSpec(text="x", show_for_seconds=0)
-        with pytest.raises(ValueError, match="show_for_seconds must be positive"):
-            TitleSpec(text="x", show_for_seconds=-2)
+            TitleSpec(text="x", show_for_seconds=seconds)
 
     def test_round_trip(self):
         t = TitleSpec(text="Beach Day", position="bottom",
@@ -238,6 +237,10 @@ class TestMotionChoice:
         assert motion.size[0][1] == pytest.approx(1.15)
         assert motion.size[-1][1] == pytest.approx(1.15)
 
+    def test_auto_cannot_be_rendered_without_the_project_mix(self):
+        with pytest.raises(ValueError, match="auto"):
+            MotionChoice(kind="auto").plan_transform(48)
+
     @pytest.mark.parametrize(
         "kind, direction",
         [
@@ -306,9 +309,10 @@ class TestAudioSettings:
         with pytest.raises(ValueError, match="snap_to must be one of"):
             AudioSettings(soundtrack_path="x.mp3", snap_to="badanimal")
 
-    def test_rejects_negative_tolerance(self):
+    @pytest.mark.parametrize("tolerance", [-0.1, float("inf"), float("nan")])
+    def test_rejects_invalid_tolerance(self, tolerance):
         with pytest.raises(ValueError, match="tolerance_seconds must be >= 0"):
-            AudioSettings(soundtrack_path="x.mp3", tolerance_seconds=-0.1)
+            AudioSettings(soundtrack_path="x.mp3", tolerance_seconds=tolerance)
 
     def test_round_trip(self):
         a = AudioSettings(
@@ -604,8 +608,9 @@ class TestValidate:
         problems = p.validate()
         assert any("default_item_duration_seconds" in m for m in problems)
 
-    def test_negative_target_duration(self):
-        p = SlideshowProject(target_total_duration_seconds=-1.0)
+    @pytest.mark.parametrize("value", [-1.0, float("inf"), float("nan")])
+    def test_invalid_target_duration(self, value):
+        p = SlideshowProject(target_total_duration_seconds=value)
         problems = p.validate()
         assert any("target_total_duration_seconds" in m for m in problems)
 
@@ -629,6 +634,7 @@ class TestJsonRoundTrip:
     def _make_full_project(self) -> SlideshowProject:
         return SlideshowProject(
             name="Hawaii 2024",
+            seed=73,
             default_item_duration_seconds=5.0,
             default_transition=TransitionChoice(kind="fade", duration_frames=18),
             default_motion=MotionChoice(kind="zoom_in", direction="center",
@@ -704,6 +710,11 @@ class TestJsonRoundTrip:
                 "name": "X",
             })
 
+    @pytest.mark.parametrize("seed", [None, True, 1.5, "random"])
+    def test_invalid_seed_is_not_silently_replaced(self, seed):
+        with pytest.raises(ValueError, match="seed"):
+            SlideshowProject.from_dict({"seed": seed})
+
     def test_from_dict_accepts_legacy_soundtrack_path_field(self):
         # Older saved projects had a top-level soundtrack_path string, no
         # AudioSettings block. Make sure those still load cleanly.
@@ -720,6 +731,7 @@ class TestJsonRoundTrip:
         # using all the documented defaults.
         loaded = SlideshowProject.from_dict({})
         assert loaded.name == "Slideshow"
+        assert loaded.seed == 0
         assert loaded.items == []
         assert loaded.default_item_duration_seconds == 4.0
         assert loaded.default_transition.kind == "dissolve"
@@ -773,9 +785,15 @@ class TestFramingSettings:
             pm.FramingSettings(mode="stretch")
 
     def test_accumulate_is_supported(self):
-        settings = pm.FramingSettings(backdrop="accumulate")
+        settings = pm.FramingSettings.from_dict({"backdrop": "accumulate"})
         assert settings.backdrop_alpha == 1.0
         assert not settings.is_default()
+        assert not settings.stacked  # Older piles should not suddenly change pose.
+
+    def test_stacking_is_an_explicit_opt_in(self):
+        assert not pm.FramingSettings(stacked=True).is_default()
+        with pytest.raises(ValueError, match="stacked"):
+            pm.FramingSettings.from_dict({"stacked": "false"})
 
     def test_rejects_unimplemented_backdrop(self):
         # Better to fail loudly than to silently ignore a backdrop the
@@ -799,7 +817,7 @@ class TestFramingSettings:
 
     def test_project_round_trips_framing(self):
         project = pm.SlideshowProject(name="p")
-        project.framing = pm.FramingSettings(mode="fill", backdrop="solid")
+        project.framing = pm.FramingSettings(mode="fill", backdrop="solid", stacked=True)
         restored = pm.SlideshowProject.from_json(project.to_json())
         assert restored.framing == project.framing
 

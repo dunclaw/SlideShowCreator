@@ -83,10 +83,11 @@ shortening one overlap can free up budget for the next.
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
 from dataclasses import dataclass, field, replace
 from typing import Callable, List, Optional, Sequence
 
-from .project_model import SlideshowProject, TransitionChoice
+from .project_model import SlideshowProject, TitleSpec, TransitionChoice
 
 
 #: Asked, per boundary, whether that transition animates the outgoing slide
@@ -109,6 +110,7 @@ MIN_VISIBLE_FRAMES = 1
 #: head of each slide lives on V2 above it.
 LOWER_TRACK = 1
 UPPER_TRACK = 2
+TITLE_TRACK = 3
 
 #: ``PlacedClip.segment`` values. A slide with no overlap on either side is
 #: a single ``WHOLE`` clip. Otherwise it is cut into a ``BODY`` on V1 plus a
@@ -206,22 +208,35 @@ class PlacedClip:
 
 
 @dataclass
+class PlacedTitle:
+    """One V3 overlay for a slide, independent of its photo segment cuts."""
+
+    index: int
+    spec: TitleSpec
+    record_frame: int
+    length_frames: int
+
+
+@dataclass
 class TimelineLayout:
     """The full placement plan for a project.
 
     ``clips`` holds timeline *segments* in placement order, so a split slide
     contributes two entries sharing one ``index``. ``transitions[i]`` is the
     (clamped) transition from slide ``i`` into slide ``i + 1``, so it always
-    has ``slide_count - 1`` entries.
+    has ``slide_count - 1`` entries. ``titles`` never extend the photo layout.
     """
 
     fps: float = DEFAULT_FPS
     clips: List[PlacedClip] = field(default_factory=list)
     transitions: List[TransitionChoice] = field(default_factory=list)
+    titles: List[PlacedTitle] = field(default_factory=list)
 
     @property
     def track_count(self) -> int:
-        """Highest video track index used (1 when nothing overlaps)."""
+        """Highest video track used, reserving V3 only for actual titles."""
+        if self.titles:
+            return TITLE_TRACK
         if not self.clips:
             return 1
         return max(c.track_index for c in self.clips)
@@ -321,13 +336,105 @@ def _clamp_overlaps(lengths: Sequence[int], requested: Sequence[int]) -> List[in
     return overlaps
 
 
+def _fit_lengths(
+    lengths: List[int], minimums: Sequence[int], maximums: Sequence[int], target: int
+) -> None:
+    """Scale full slide lengths to an exact frame budget, including overlaps."""
+    if not sum(minimums) <= target <= sum(maximums):
+        raise ValueError(
+            "Cannot fit target duration with these overlaps, locked slides and source lengths."
+        )
+
+    # Freeze slides that hit a limit, then redistribute their excess/shortfall
+    # among the others. All original lengths are already within their bounds.
+    remaining = list(range(len(lengths)))
+    while remaining:
+        weight = sum(lengths[i] for i in remaining)
+        shares = {i: lengths[i] * target for i in remaining}
+        free = []
+        for i in remaining:
+            if shares[i] <= minimums[i] * weight:
+                lengths[i] = minimums[i]
+            elif shares[i] >= maximums[i] * weight:
+                lengths[i] = maximums[i]
+            else:
+                free.append(i)
+                continue
+            target -= lengths[i]
+        if len(free) == len(remaining):
+            # Largest remainders get the spare frames; ties keep slide order.
+            for i in free:
+                lengths[i] = shares[i] // weight
+                target -= lengths[i]
+            for i in sorted(free, key=lambda i: shares[i] % weight, reverse=True)[:target]:
+                lengths[i] += 1
+            return
+        remaining = free
+
+
+def _retime(
+    project: SlideshowProject,
+    lengths: List[int],
+    overlaps: Sequence[int],
+    source_frames: Optional[Sequence[Optional[int]]],
+    fps: float,
+    sync_points_seconds: Sequence[float],
+) -> None:
+    """Fit first, then move each boundary by trading frames between its slides."""
+    target = project.target_total_duration_seconds
+    audio = project.audio
+    sync = audio is not None and audio.beat_sync_enabled and len(sync_points_seconds) > 0
+    if target is None and not sync:
+        return
+    if target is not None and (not math.isfinite(target) or target <= 0):
+        raise ValueError("target_total_duration_seconds must be finite and positive.")
+    budget = sum(lengths) if target is None else seconds_to_frames(target, fps) + sum(overlaps)
+    edges = [0, *overlaps, 0]
+    minimums, maximums = [], []
+    for i, item in enumerate(project.items):
+        available = source_frames[i] if source_frames is not None else None
+        minimum = edges[i] + edges[i + 1] + MIN_VISIBLE_FRAMES
+        maximum = available if available is not None and available > 0 else budget
+        minimums.append(lengths[i] if item.locked_duration else minimum)
+        maximums.append(lengths[i] if item.locked_duration else maximum)
+    if target is not None:
+        _fit_lengths(lengths, minimums, maximums, budget)
+
+    if not sync:
+        return
+    tolerance = audio.tolerance_seconds * fps
+    start = 0
+    for i, overlap in enumerate(overlaps):
+        start += lengths[i] - overlap
+        centre = start + overlap / 2
+        pos = bisect_left(sync_points_seconds, centre / fps)
+        nearest = min(
+            sync_points_seconds[max(0, pos - 1):pos + 1],
+            key=lambda seconds: abs(seconds * fps - centre),
+        )
+        distance = nearest * fps - centre
+        delta = round(distance)
+        # Check both the actual hit and the quantised shift. Never move a
+        # boundary to a non-musical position just to squeeze it into budget.
+        if (
+            max(abs(distance), abs(delta)) <= tolerance
+            and minimums[i] <= lengths[i] + delta <= maximums[i]
+            and minimums[i + 1] <= lengths[i + 1] - delta <= maximums[i + 1]
+        ):
+            lengths[i] += delta
+            lengths[i + 1] -= delta
+            start += delta
+
+
 def plan_layout(
     project: SlideshowProject,
     *,
     fps: float = DEFAULT_FPS,
     source_frames: Optional[Sequence[Optional[int]]] = None,
+    overlap: bool = True,
     prefers_outgoing_on_top: Optional[OutgoingOnTopPredicate] = None,
     resolve_duration: Optional[DurationResolver] = None,
+    sync_points_seconds: Sequence[float] = (),
 ) -> TimelineLayout:
     """Compute where every clip lands and how long each overlap really is.
 
@@ -336,6 +443,7 @@ def plan_layout(
       frames (``None`` for "unbounded", which is the right answer for
       still images). A clip is never asked to play more frames than its
       source has.
+    * ``overlap`` — use hard cuts instead of project transitions when false.
     * ``prefers_outgoing_on_top`` — predicate asked, per boundary, whether
       that transition animates the *outgoing* slide rather than the incoming
       one; those boundaries get a TAIL instead of a HEAD. Defaults to "no"
@@ -349,6 +457,9 @@ def plan_layout(
       that doesn't pass one can't get a silently arbitrary overlap;
       :func:`slideshow.transitions.resolve_duration_frames` is what the
       builder passes.
+    * ``sync_points_seconds`` — sorted hits from the selected analysis stream,
+      relative to the soundtrack start. Fit to the project's target duration
+      first, then snap centres (including cuts) without changing the total.
 
     Raises :class:`ValueError` for an empty project.
     """
@@ -371,7 +482,9 @@ def plan_layout(
                 length = min(length, int(available))
         lengths.append(max(1, length))
 
-    choices = _requested_overlaps(project)
+    choices = _requested_overlaps(project) if overlap else [
+        TransitionChoice(kind="none", duration_frames=0) for _ in items[1:]
+    ]
     # A hard cut must request *no* overlap regardless of the duration it
     # carries. ``TransitionChoice(kind="none", duration_frames=24)`` is easy
     # to write by accident, and honouring the 24 would carve out an overlap
@@ -395,6 +508,7 @@ def plan_layout(
                 int(resolve_duration(choice, min(lengths[i], lengths[i + 1])))
             )
     overlaps = _clamp_overlaps(lengths, requested)
+    _retime(project, lengths, overlaps, source_frames, fps, sync_points_seconds)
 
     transitions = [
         replace(choice, duration_frames=d) if d != choice.duration_frames else choice
@@ -402,6 +516,7 @@ def plan_layout(
     ]
 
     clips: List[PlacedClip] = []
+    titles: List[PlacedTitle] = []
     # Which side of each boundary goes on the upper track. Exactly one slide
     # per boundary is lifted onto V2, which is what keeps V1 contiguous.
     outgoing_on_top = [
@@ -478,9 +593,23 @@ def plan_layout(
                 )
             )
 
+        spec = items[i].title
+        if spec is not None and spec.text.strip():
+            # One title spans the whole slide, including any head and tail.
+            # On a shared frame the incoming title owns V3, not both captions.
+            if titles:
+                previous = titles[-1]
+                previous.length_frames = min(
+                    previous.length_frames, record_frame - previous.record_frame
+                )
+            duration = length
+            if spec.show_for_seconds is not None:
+                duration = min(length, seconds_to_frames(spec.show_for_seconds, fps))
+            titles.append(PlacedTitle(i, spec, record_frame, duration))
+
         record_frame += length - lead_out
 
-    return TimelineLayout(fps=fps, clips=clips, transitions=transitions)
+    return TimelineLayout(fps=fps, clips=clips, transitions=transitions, titles=titles)
 
 
 __all__ = [
@@ -494,6 +623,8 @@ __all__ = [
     "DurationResolver",
     "OutgoingOnTopPredicate",
     "PlacedClip",
+    "PlacedTitle",
+    "TITLE_TRACK",
     "TimelineLayout",
     "UPPER_TRACK",
     "plan_layout",
