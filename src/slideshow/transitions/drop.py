@@ -22,9 +22,8 @@ bounce goes **up** after impact rather than overshooting below centre —
 overshooting below is a spring, not a falling object — and the second
 bounce is roughly a third of the first so the decay is visible.
 
-X is fixed at 0.5 throughout. A future refinement could expose
-``params["bounces"]`` to chain more overshoots, and a small rotation
-would sell the "thrown photograph" feel.
+X is fixed at 0.5 throughout. For an off-axis toss with a tilted landing
+instead of a vertical bounce, use :mod:`throw`.
 """
 
 from __future__ import annotations

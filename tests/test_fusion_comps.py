@@ -1090,13 +1090,18 @@ class TestAddCanvas:
         )
         assert canvas_calls["TopLeftAlpha"] == 1.0
 
-    def test_accumulate_rebuilds_prior_photos_bottom_up(self):
+    @pytest.mark.parametrize(
+        "mode,landscape,portrait",
+        [("fit", (2880, 2160), (1620, 2160)), ("fill", (3840, 2880), (3840, 5120))],
+    )
+    def test_accumulate_rebuilds_prior_photos_bottom_up(self, mode, landscape, portrait):
         comp, _ = self._comp()
         built = fc.add_canvas(
             comp,
             MagicMock(),
             frame_size=(3840, 2160),
             source_size=(1536, 2048),
+            mode=mode,
             backdrop="accumulate",
             backdrop_sources=(
                 (r"D:\photos\one.jpg", 2048, 1536),
@@ -1118,8 +1123,8 @@ class TestAddCanvas:
         second_size = dict(
             c.args for c in built["backdrop_fit_1"].SetInput.call_args_list
         )
-        assert (first_size["Width"], first_size["Height"]) == (2880.0, 2160.0)
-        assert (second_size["Width"], second_size["Height"]) == (1620.0, 2160.0)
+        assert (first_size["Width"], first_size["Height"]) == landscape
+        assert (second_size["Width"], second_size["Height"]) == portrait
         # Each photo settles exactly where it was last displayed, so the pile
         # matches the outgoing layer pixel for pixel at the hand-off.
         first = dict(c.args for c in built["backdrop_pose_0"].SetInput.call_args_list)

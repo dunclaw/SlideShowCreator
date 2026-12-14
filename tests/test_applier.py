@@ -963,7 +963,9 @@ def test_page_turn_uses_the_same_frame_sized_canvas_as_2d_segments():
     pixels.
     """
     comp = _FakeComp()
-    spec = _page_spec()
+    spec = _page_spec(motion=TransformAnimation(
+        center=[(0, (0.46, 0.53))], size=[(0, 0.8)], angle=[(0, -6.0)],
+    ))
     spec.framing = Framing(
         frame_width=3840,
         frame_height=2160,
@@ -979,6 +981,11 @@ def test_page_turn_uses_the_same_frame_sized_canvas_as_2d_segments():
     assert built["renderer"].inputs["Height"] == 2160.0
     assert built["render_size"] == (3840.0, 2160.0)
     assert built["plane_size"] == (pytest.approx(16.0 / 9.0), 1.0)
+    pose = built["motion_transform"].inputs
+    assert pose[fc.TRANSFORM3D_TRANSLATE_X] == pytest.approx(-0.04 * 16 / 9)
+    assert pose[fc.TRANSFORM3D_TRANSLATE_Y] == pytest.approx(0.03)
+    assert pose[fc.TRANSFORM3D_SCALE_X] == pose[fc.TRANSFORM3D_SCALE_Y] == 0.8
+    assert pose[fc.TRANSFORM3D_ROTATE_Z] == -6.0
 
 
 def test_page_turn_rotates_the_photo_over_a_stationary_project_backdrop():

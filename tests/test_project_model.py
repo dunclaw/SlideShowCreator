@@ -59,7 +59,7 @@ class TestTransitionChoice:
             "blur_through_black", "pixelate", "smooth_cut",
             "slide_left", "slide_right", "slide_top", "slide_bottom",
             "push_left", "push_right", "push_top", "push_bottom",
-            "zoom_in", "zoom_out", "flip", "drop",
+            "zoom_in", "zoom_out", "flip", "drop", "throw",
         ],
     )
     def test_all_documented_kinds_accepted(self, kind):
@@ -784,9 +784,15 @@ class TestFramingSettings:
             pm.FramingSettings(mode="stretch")
 
     def test_accumulate_is_supported(self):
-        settings = pm.FramingSettings(backdrop="accumulate")
+        settings = pm.FramingSettings.from_dict({"backdrop": "accumulate"})
         assert settings.backdrop_alpha == 1.0
         assert not settings.is_default()
+        assert not settings.stacked  # Older piles should not suddenly change pose.
+
+    def test_stacking_is_an_explicit_opt_in(self):
+        assert not pm.FramingSettings(stacked=True).is_default()
+        with pytest.raises(ValueError, match="stacked"):
+            pm.FramingSettings.from_dict({"stacked": "false"})
 
     def test_rejects_unimplemented_backdrop(self):
         # Better to fail loudly than to silently ignore a backdrop the
@@ -810,7 +816,7 @@ class TestFramingSettings:
 
     def test_project_round_trips_framing(self):
         project = pm.SlideshowProject(name="p")
-        project.framing = pm.FramingSettings(mode="fill", backdrop="solid")
+        project.framing = pm.FramingSettings(mode="fill", backdrop="solid", stacked=True)
         restored = pm.SlideshowProject.from_json(project.to_json())
         assert restored.framing == project.framing
 

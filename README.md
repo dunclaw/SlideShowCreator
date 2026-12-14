@@ -16,7 +16,7 @@ Fusion-driven transitions. Soundtrack analysis, beat sync, and titles are planne
 Working end-to-end: an ordered list of media becomes a Resolve timeline with
 animated transitions between every slide.
 
-- `slideshow.project_model` — the slideshow as data (24 transition kinds,
+- `slideshow.project_model` — the slideshow as data (transitions, framing,
   motions, titles, audio settings, JSON persistence).
 - `slideshow.auto_mix` — seeded transition and motion choices made before layout.
 - `slideshow.layout` — pure placement maths: alternating V1/V2 tracks,
@@ -70,6 +70,17 @@ to `auto` for pans and zooms on stills of at least one second. Auto leaves
 video motion alone and uses gentler transitions on either side of video.
 Explicit transitions and motions override Auto.
 
+Check **Stack photos** to give each print a small tilt, offset and scale.
+Choose **throw** for a diagonal toss that overshoots and settles. Without
+the checkbox, only photos arriving by throw receive a pose. Auto never
+selects throw. Poses use the same project `seed` independently of Auto.
+
+The checkbox saves `framing.stacked: true` and `framing.backdrop: "accumulate"`.
+Accumulate keeps up to eight earlier photos over `framing.backdrop_color`
+(black by default), excluding photos that moved or faded away. In JSON
+you can choose another backdrop independently of the poses. Old projects
+keep their original framing.
+
 Each build saves a `project.json` before modifying Resolve, under
 `SlideShowCreator/projects/<build-id>` in the user's local application data
 directory (`%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS,
@@ -91,6 +102,7 @@ Try it against a running Resolve with an open project:
 ```
 py -3.14 scripts\build_demo_timeline.py <folder-of-images> --transition slide_left
 py -3.14 scripts\build_demo_timeline.py <folder-of-images> --transition auto --seed 14
+py -3.14 scripts\build_demo_timeline.py <folder-of-images> --stacked --transition throw --seed 14
 py -3.14 scripts\build_demo_timeline.py --list-transitions
 ```
 

@@ -1034,7 +1034,7 @@ def add_canvas(
             hold_loader_still(loader, path)
 
             settled_w, settled_h = framed_size(
-                source_w, source_h, frame_w, frame_h, mode="fit"
+                source_w, source_h, frame_w, frame_h, mode=mode
             )
             settled = find_or_add_tool(
                 comp,

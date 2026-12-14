@@ -6,7 +6,8 @@ Usage (Resolve must be running and have an open project):
 Options of note:
     --transition KIND   transition between slides (default: dissolve, auto for a mix).
                         Use ``--list-transitions`` to see them all.
-    --seed N            repeatable Auto mix (default: 0).
+    --seed N            repeatable Auto mix and print poses (default: 0).
+    --stacked           tilt and offset every print; pairs with --transition throw.
     --frames N          transition length in frames. Omit it and the length
                         is derived from the slide length, which is normal.
     --sweep             build one timeline that uses a *different* transition
@@ -83,19 +84,23 @@ def main(argv=None) -> int:
     p.add_argument(
         "--backdrop",
         choices=BACKDROP_KINDS,
-        default="none",
-        help="What fills the bars in 'fit' mode (default: none, i.e. transparent)",
+        help="What shows behind the photo (default: accumulate with --stacked, otherwise none)",
+    )
+    p.add_argument(
+        "--stacked",
+        action="store_true",
+        help="Give each photo a seeded tilt, offset and scale",
     )
     p.add_argument(
         "--backdrop-color",
         default="0,0,0",
-        help="Comma-separated R,G,B in 0..1 for --backdrop solid",
+        help="Comma-separated R,G,B in 0..1 for the solid or accumulate backdrop",
     )
     p.add_argument("--name", default="SlideShowCreator Demo", help="Timeline name")
     p.add_argument(
         "--transition", default="dissolve", help="Transition kind between slides"
     )
-    p.add_argument("--seed", type=int, default=0, help="Seed for the Auto mix")
+    p.add_argument("--seed", type=int, default=0, help="Seed for the Auto mix and print poses")
     p.add_argument(
         "--frames",
         type=int,
@@ -162,6 +167,8 @@ def main(argv=None) -> int:
             return 2
     if args.sweep and args.flat:
         p.error("--sweep needs the overlapping layout, so it can't be used with --flat")
+    if args.stacked and args.flat:
+        p.error("--stacked needs Fusion comps, so it can't be used with --flat")
 
     paths = _gather(args.folder)
     if args.sweep:
@@ -204,7 +211,8 @@ def main(argv=None) -> int:
     )
     project.framing = FramingSettings(
         mode=args.fit,
-        backdrop=args.backdrop,
+        stacked=args.stacked,
+        backdrop=args.backdrop or ("accumulate" if args.stacked else "none"),
         backdrop_color=tuple(float(c) for c in args.backdrop_color.split(",")),
     )
     if args.sweep:
