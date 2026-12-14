@@ -9,7 +9,7 @@ import pytest
 
 from slideshow import resolve_ui
 from slideshow.folder_project import gather_images, project_from_folder
-from slideshow.project_model import SlideshowProject
+from slideshow.project_model import SlideshowProject, TitleSpec
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +31,8 @@ def test_folder_project_uses_same_alphabetical_order_as_demo(images):
     assert project.default_item_duration_seconds == 2.5
     assert project.default_transition.kind == "auto"
     assert project.framing.is_default()
+    assert project.target_total_duration_seconds is None
+    assert all(item.duration_seconds is None and item.title is None for item in project.items)
     assert all(Path(item.path).is_absolute() for item in project.items)
 
 
@@ -66,14 +68,38 @@ def test_empty_folder_is_rejected(tmp_path):
 
 class FakeUI:
     def __getattr__(self, kind):
-        def create(value):
-            return (kind, value)
+        def create(value, children=None):
+            return (kind, value if children is None else children)
         return create
 
 
 class FakeCombo(SimpleNamespace):
+    def __init__(self, events, **attributes):
+        super().__init__(**attributes)
+        self.events = events
+        self.values = []
+        self._index = -1
+
+    @property
+    def CurrentIndex(self):
+        return self._index
+
+    @CurrentIndex.setter
+    def CurrentIndex(self, index):
+        if self._index != index:
+            self._index = index
+            handler = getattr(self.events, "CurrentIndexChanged", None)
+            if handler:
+                handler({"Index": index})
+
+    def Clear(self):
+        self.values.clear()
+        self.CurrentIndex = -1
+
     def AddItems(self, values):
-        self.values = values
+        self.values.extend(values)
+        if self.CurrentIndex == -1 and self.values:
+            self.CurrentIndex = 0
 
 
 class FakeDispatcher:
@@ -83,23 +109,24 @@ class FakeDispatcher:
         self.visible = False
 
     def AddWindow(self, attributes, layout):
+        events = {attributes["ID"]: SimpleNamespace()}
+
         def collect(node):
             kind, value = node
             if isinstance(value, list):
                 for child in value:
                     collect(child)
-            elif "ID" in value:
-                item = FakeCombo(**value) if kind == "ComboBox" else SimpleNamespace(**value)
+            elif isinstance(value, dict) and "ID" in value:
+                assert value["ID"] not in events
+                on = events[value["ID"]] = SimpleNamespace()
+                item = FakeCombo(on, **value) if kind == "ComboBox" else SimpleNamespace(**value)
                 if kind == "LineEdit" and not hasattr(item, "Text"):
                     item.Text = ""
-                item.Enabled = True
+                item.Enabled = value.get("Enabled", True)
                 self.items[value["ID"]] = item
         collect(layout)
         self.window = SimpleNamespace(
-            On=SimpleNamespace(**{
-                key: SimpleNamespace()
-                for key in ("SlideShowCreator", "Close", "Browse", "Build")
-            }),
+            On=SimpleNamespace(**events),
             GetItems=lambda: self.items,
             Show=lambda: setattr(self, "visible", True),
             Hide=lambda: setattr(self, "visible", False),
@@ -118,7 +145,7 @@ class FakeDispatcher:
 def dialog(images, monkeypatch, tmp_path):
     context = SimpleNamespace(
         resolve=object(),
-        project=SimpleNamespace(GetName=lambda: "Open project"),
+        project=SimpleNamespace(GetName=lambda: "Open project", GetSetting=lambda name: "24"),
         fusion=SimpleNamespace(RequestDir=lambda initial: str(images)),
     )
     monkeypatch.setattr(resolve_ui, "project_directory", lambda: tmp_path / "records")
@@ -131,6 +158,18 @@ def dialog(images, monkeypatch, tmp_path):
 def test_build_saves_json_before_using_existing_builder(dialog, monkeypatch, tmp_path):
     dialog.items["Transition"].CurrentIndex = dialog.transition_kinds.index("auto")
     dialog.items["Stacked"].Checked = True
+    dialog.items["TotalLength"].Text = "1:30.5"
+    dialog.items["PhotoSeconds"].Text = "5.5"
+    dialog.items["Caption"].Text = "Arrival"
+    dialog.items["CaptionPosition"].CurrentIndex = 0
+    dialog.items["CaptionSeconds"].Text = "2"
+    dialog.items["Photo"].CurrentIndex = 1
+    assert not dialog.items["Caption"].Text
+    dialog.items["Caption"].Text = "Sunset"
+    dialog.items["CaptionPosition"].CurrentIndex = 2
+    dialog.items["Photo"].CurrentIndex = 0
+    assert dialog.items["Caption"].Text == "Arrival"
+    dialog.items["Caption"].Text = "Arriving by train"
 
     def build(project, context):
         records = list((tmp_path / "records").glob("*/project.json"))
@@ -139,6 +178,12 @@ def test_build_saves_json_before_using_existing_builder(dialog, monkeypatch, tmp
         assert saved.to_dict() == project.to_dict()
         assert saved.default_transition.kind == "auto"
         assert saved.framing.stacked and saved.framing.backdrop == "accumulate"
+        assert saved.target_total_duration_seconds == 90.5
+        first, second = saved.items
+        assert first.duration_seconds == 5.5 and first.locked_duration
+        assert first.title == TitleSpec("Arriving by train", position="top", show_for_seconds=2)
+        assert second.duration_seconds is None and not second.locked_duration
+        assert second.title == TitleSpec("Sunset", position="bottom")
         assert context.resolve is dialog.context.resolve
         assert not dialog.items["Build"].Enabled
         return SimpleNamespace(timeline=SimpleNamespace(GetName=lambda: project.name))
@@ -152,16 +197,86 @@ def test_build_saves_json_before_using_existing_builder(dialog, monkeypatch, tmp
     assert dialog.items["Close"].Enabled
 
 
-def test_invalid_input_does_not_build_or_write_records(dialog, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("Seconds", "nan", "finite, positive"),
+        ("PhotoSeconds", "0", "a.jpg: fixed duration"),
+        ("CaptionSeconds", "inf", "a.jpg: caption duration"),
+        ("TotalLength", "1:60", "minutes:seconds"),
+        ("TotalLength", "-1", "finite, positive"),
+        ("TotalLength", "0.1", "Cannot fit"),
+    ],
+)
+def test_invalid_input_does_not_build_or_write_records(
+    dialog, monkeypatch, tmp_path, field, value, message
+):
     def unexpected(*args, **kwargs):
         pytest.fail("Invalid input must not reach Resolve")
 
     monkeypatch.setattr(resolve_ui, "build_slideshow", unexpected)
-    dialog.items["Seconds"].Text = "nan"
+    dialog.items["Caption"].Text = "Arrival"
+    dialog.items[field].Text = value
+    dialog.items["Photo"].CurrentIndex = 1
     dialog.build({})
-    assert "finite, positive" in dialog.items["Status"].PlainText
+    assert message in dialog.items["Status"].PlainText
     assert not (tmp_path / "records").exists()
     assert dialog.items["Build"].Enabled
+
+
+def test_refresh_keeps_edits_with_files_and_clearing_restores_defaults(dialog, images, monkeypatch):
+    items = dialog.items
+    items["PhotoSeconds"].Text = "3"
+    items["Caption"].Text = "Original"
+    items["CaptionSeconds"].Text = "1"
+    items["CaptionPosition"].CurrentIndex = 0
+    (images / "0.jpg").touch()
+    dialog.window.On.Refresh.Clicked({})
+    assert items["Photo"].CurrentIndex == 1
+    assert items["Caption"].Text == "Original"
+    items["Photo"].CurrentIndex = 0
+    assert items["Caption"].Text == items["PhotoSeconds"].Text == ""
+    items["Caption"].Text = "First"
+    items["Photo"].CurrentIndex = 1
+    dialog.window.On.ClearCaption.Clicked({})
+    assert not items["Caption"].Text and not items["CaptionSeconds"].Text
+    assert items["PhotoSeconds"].Text == "3"
+    items["PhotoSeconds"].Text = ""
+    items["TotalLength"].Text = "12.5"
+    (images / "b.PNG").unlink()
+
+    def build(project, context):
+        assert project.target_total_duration_seconds == 12.5
+        first, second = project.items
+        assert Path(first.path).name == "0.jpg" and first.title == TitleSpec("First")
+        assert second.title is None
+        assert second.duration_seconds is None and not second.locked_duration
+        return SimpleNamespace(timeline=SimpleNamespace(GetName=lambda: project.name))
+
+    monkeypatch.setattr(resolve_ui, "build_slideshow", build)
+    dialog.build({})
+    assert "Created timeline" in items["Status"].PlainText
+    assert items["Photo"].values == ["1 of 2: 0.jpg", "2 of 2: a.jpg"]
+
+
+def test_pasted_folder_disables_stale_editor_and_never_reuses_a_filename(dialog, images):
+    other = images / "other"
+    other.mkdir()
+    (other / "a.jpg").touch()
+    items = dialog.items
+    items["Caption"].Text = "Old folder"
+    items["PhotoSeconds"].Text = "6"
+    items["Folder"].Text = str(other)
+    dialog.window.On.Folder.TextEdited({})
+    assert not items["Photo"].Enabled and not items["Caption"].Enabled
+    dialog.window.On.Folder.ReturnPressed({})
+    assert items["Photo"].values == ["1 of 1: a.jpg"]
+    assert items["Caption"].Enabled
+    assert items["Caption"].Text == items["PhotoSeconds"].Text == ""
+    (other / "a.jpg").unlink()
+    dialog.window.On.Refresh.Clicked({})
+    assert "No supported images" in items["Status"].PlainText
+    assert not items["Photo"].values and not items["Caption"].Enabled
 
 
 def test_build_failure_is_visible_and_retry_is_enabled(dialog, monkeypatch):

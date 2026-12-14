@@ -60,8 +60,22 @@ into your system Python.
 
 ## Use inside Resolve
 
-Browse to an image folder, set seconds per slide, choose a transition, enter
-a timeline name, then click **Create timeline**.
+Browse to an image folder, choose the default seconds per photo, a transition
+and a timeline name, then click **Create timeline**. For a simple slideshow
+you can leave all the other fields alone.
+
+- **Photo** lists the images in order. Select one to edit it. Changes stay
+  with that file as you switch photos; there's no Apply step. If you paste a
+  folder path, press Enter. Click **Refresh** after adding or removing photos.
+- **Fixed seconds** sets a time for just that photo. Erase the value to use
+  the default again.
+- **Caption** adds editable text at the top, center or bottom. **Show for (s)**
+  counts from the start of the photo. Leave it blank for the whole photo;
+  the next caption takes over if photos overlap. **Clear** removes the caption
+  without changing the photo's time.
+- **Total length** accepts seconds (`90`) or minutes and seconds (`1:30`).
+  It includes transitions and adjusts only photos without a fixed time.
+  If it can't fit, change the total or clear some fixed times before retrying.
 
 Images in the folder are sorted alphabetically; subfolders are not scanned.
 Supported extensions: JPG/JPEG, PNG, TIF/TIFF, BMP, WebP, HEIC (actual import
@@ -160,8 +174,8 @@ to clips; run those only on a disposable timeline.
 
 ### Per-slide titles
 
-Attach a `TitleSpec` in Python or set the equivalent `title` object on a media
-item in project JSON. The folder dialog does not edit titles.
+The dialog saves each caption as a `TitleSpec`. You can also attach one in
+Python or set the equivalent `title` object on a media item in project JSON.
 
 ```python
 from slideshow.project_model import SlideshowProject, TitleSpec
