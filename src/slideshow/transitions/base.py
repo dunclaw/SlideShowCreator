@@ -223,11 +223,16 @@ def reverse_page_turn(
     """
     if animation is None or animation.is_empty():
         return None
+    # Page turns settle on the last *visible* frame, not the following cut.
+    last_frame = max(0, duration_frames - 1)
     return PageTurnAnimation(
-        angle=animation.reversed_angle(duration_frames),
         hinge=animation.hinge,
         focal_length=animation.focal_length,
         cull_backface=animation.cull_backface,
+        **{
+            name: reverse_keyframes(getattr(animation, name), last_frame)
+            for name in PageTurnAnimation.CHANNELS
+        },
     )
 
 

@@ -17,7 +17,7 @@ sync and total-duration fitting. Music controls in the dialog are still planned.
 Working end-to-end: an ordered list of media becomes a Resolve timeline with
 animated transitions between every slide.
 
-- `slideshow.project_model` — the slideshow as data (24 transition kinds,
+- `slideshow.project_model` — the slideshow as data (transition choices,
   motions, titles, audio settings, JSON persistence).
 - `slideshow.auto_mix` — seeded transition and motion choices made before layout.
 - `slideshow.layout` — pure placement maths: V1/V2 photo tracks, optional V3
@@ -68,6 +68,13 @@ Supported extensions: JPG/JPEG, PNG, TIF/TIFF, BMP, WebP, HEIC (actual import
 support depends on Resolve). **Auto** favors dissolves and fades, avoids
 repeating adjacent effects, and reserves flourishes like page turns for
 longer stills. The transition selector doesn't turn on slide motion.
+
+For 3D turns, `page_turn` lays down the incoming photo and `page_turn_away`
+lifts the outgoing photo. `page_turn_slide` adds diagonal travel,
+`page_turn_zoom` brings the page toward the camera, `flip_chart` swings down
+from the top, `page_turn_roll` tilts the page, and `page_curl` bends the
+sheet. These movements settle before the cut without changing the photo's
+framing or its ongoing pan and zoom.
 
 The project JSON stores an integer `seed` (default `0`, including older
 projects). Rebuilding the same project with the same media and frame rate

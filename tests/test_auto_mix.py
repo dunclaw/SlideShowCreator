@@ -78,6 +78,14 @@ def test_auto_avoids_fixed_neighbors_and_preserves_overrides():
     assert mix.transition_after(4).is_cut()
 
 
+def test_auto_avoids_a_second_flourish_beside_a_fixed_page_variant():
+    project = _project(4, seed=14)  # Otherwise the second transition is a page peel.
+    project.items[2].outgoing_transition = TransitionChoice("page_curl")
+    mix = resolve_auto(project)
+    assert mix.transition_after(1).kind not in {"page_turn", "page_turn_away", "drop", "flip"}
+    assert mix.transition_after(2).kind == "page_curl"
+
+
 @pytest.mark.parametrize("path, seconds", [("clip.MOV", None), ("short.jpg", 0.75)])
 def test_video_and_brief_stills_stay_static_and_quiet_on_both_sides(path, seconds):
     project = _project(3, seed=42)  # Would otherwise draw a push and a slide.

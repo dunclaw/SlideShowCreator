@@ -912,6 +912,17 @@ class TestPageTurn:
             assert frames == sorted(set(frames)), duration
             assert frames[-1] == duration - 1
 
+    @pytest.mark.parametrize("duration", [1, 2, 3])
+    def test_short_slide_turns_never_displace_an_endpoint(self, duration):
+        page = plan_transition(TransitionChoice("page_turn_slide", duration)).incoming.page_turn
+        assert page.angle[-1] == (duration - 1, 0.0)
+        if duration < 3:
+            assert not page.translate_x and not page.translate_y
+        else:
+            assert page.translate_x[0] == (0, 0.0)
+            assert page.translate_x[1][1] < 0.0
+            assert page.translate_x[-1] == (2, 0.0)
+
     def test_the_arc_is_front_loaded(self):
         keys = page_angle_keys(100, 100.0)
         midpoint = [value for frame, value in keys if frame == 54][0]

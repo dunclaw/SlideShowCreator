@@ -76,8 +76,8 @@ from .fusion_comps import TransformAnimation
 #: * 3D           — ``page_turn``: the incoming photo rotates in about a
 #:   vertical edge like a page being laid down. ``page_turn_away``: the
 #:   outgoing photo lifts off instead, revealing the next one underneath —
-#:   the only kind that wants the outgoing clip on the upper track. These
-#:   build a Fusion 3D scene rather than a 2D image chain.
+#:   the only kind that wants the outgoing clip on the upper track. The
+#:   slide, zoom, roll, flip-chart and curl variants share this 3D scene.
 TRANSITION_KINDS: frozenset = frozenset({
     "none",
     "auto",
@@ -101,6 +101,11 @@ TRANSITION_KINDS: frozenset = frozenset({
     "drop",
     "page_turn",
     "page_turn_away",
+    "page_turn_slide",
+    "page_turn_zoom",
+    "page_turn_roll",
+    "flip_chart",
+    "page_curl",
 })
 
 

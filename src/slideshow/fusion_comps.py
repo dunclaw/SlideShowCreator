@@ -242,15 +242,16 @@ MERGE_APPLY_MODES = {
 #: ``Shape3D`` is used in preference to ``ImagePlane3D`` because it exposes
 #: ``Width``/``Height`` explicitly — ``ImagePlane3D`` derives its size from the
 #: image and gives no way to read it back, so fitting a camera to it is
-#: guesswork. ``Shape3D`` also carries the subdivisions a ``Bender3D`` would
-#: need to curl the page later.
+#: guesswork. ``Shape3D`` also carries the subdivisions needed for a curl.
 SHAPE3D_TOOL = "Shape3D"
+BENDER3D_TOOL = "Bender3D"
 TRANSFORM3D_TOOL = "Transform3D"
 CAMERA3D_TOOL = "Camera3D"
 MERGE3D_TOOL = "Merge3D"
 RENDERER3D_TOOL = "Renderer3D"
 
 PAGE_PLANE_NAME = "SlideShowPage"
+PAGE_BENDER_NAME = "SlideShowPageBend"
 PAGE_MOTION_TRANSFORM_NAME = "SlideShowPageMotion"
 PAGE_TRANSFORM_NAME = "SlideShowPageXf"
 PAGE_CAMERA_NAME = "SlideShowPageCam"
@@ -263,9 +264,11 @@ SCENE_INPUT = "SceneInput"
 MERGE3D_SCENE_INPUT_1 = "SceneInput1"
 MERGE3D_SCENE_INPUT_2 = "SceneInput2"
 PLANE_MATERIAL_INPUT = "MaterialInput"
+TRANSFORM3D_ROTATE_X = "Transform3DOp.Rotate.X"
 TRANSFORM3D_ROTATE_Y = "Transform3DOp.Rotate.Y"
 TRANSFORM3D_ROTATE_Z = "Transform3DOp.Rotate.Z"
 TRANSFORM3D_PIVOT_X = "Transform3DOp.Pivot.X"
+TRANSFORM3D_PIVOT_Y = "Transform3DOp.Pivot.Y"
 TRANSFORM3D_TRANSLATE_X = "Transform3DOp.Translate.X"
 TRANSFORM3D_TRANSLATE_Y = "Transform3DOp.Translate.Y"
 TRANSFORM3D_TRANSLATE_Z = "Transform3DOp.Translate.Z"
@@ -274,13 +277,14 @@ TRANSFORM3D_SCALE_Y = "Transform3DOp.Scale.Y"
 PLANE_SIZE_LOCK = "SurfacePlaneInputs.SizeLock"
 PLANE_WIDTH = "SurfacePlaneInputs.Width"
 PLANE_HEIGHT = "SurfacePlaneInputs.Height"
+PLANE_SUBDIVISION_WIDTH = "SurfacePlaneInputs.SubdivisionWidth"
 PLANE_CULL_BACKFACE = "SurfacePlaneInputs.Visibility.CullBackFace"
 PLANE_LIT = "SurfacePlaneInputs.Lighting.IsAffectedByLights"
 CAMERA_FOCAL_LENGTH = "FLength"
 CAMERA_AOV = "AoV"
 
 #: Hinge edges a page can rotate about.
-PAGE_HINGES: frozenset = frozenset({"left", "right"})
+PAGE_HINGES: frozenset = frozenset({"left", "right", "top", "bottom"})
 
 #: Default page-turn lens, in mm. Fusion's own default is 35mm, which is too
 #: long to read as a fold — the page barely foreshortens. Shorter is wider and
@@ -1185,15 +1189,16 @@ def attach_transform_animation(
 # --------------------------------------------------------------------------- #
 
 class PageTurnAnimation:
-    """Declarative description of a rigid page rotating about one edge.
+    """Declarative description of a page rotating about one edge.
 
-    * ``angle``        — list of ``(frame, degrees)`` about the Y (vertical)
-                         axis. ``0`` is flat-on to camera and fills the frame
-                         exactly; ``+90`` is edge-on with the free edge tipped
-                         *toward* the camera; ``-90`` tips it away.
-    * ``hinge``        — ``"right"`` (default) or ``"left"``: which edge of the
-                         page stays put. US books are read left-to-right so
-                         pages sweep right-to-left, which is a right hinge.
+    * ``angle``        — list of ``(frame, degrees)`` about the hinge axis.
+                         ``0`` is flat-on to the camera.
+    * ``hinge``        — ``"right"`` (default) or ``"left"`` rotates about Y;
+                         ``"top"`` or ``"bottom"`` rotates about X.
+    * ``translate_x/y``— offsets in fractions of frame width and height.
+    * ``translate_z``  — travel toward the camera in unit-height world space.
+    * ``roll``         — additional Z rotation in degrees, separate from motion.
+    * ``bend``         — Bender3D Amount; zero leaves the sheet flat.
     * ``focal_length`` — camera focal length in mm. Shorter is wider, which
                          exaggerates the perspective and sells the fold.
                          The camera is always re-fitted to match, so this
@@ -1205,12 +1210,18 @@ class PageTurnAnimation:
     Frame numbers are clip-local, matching :class:`TransformAnimation`.
     """
 
-    __slots__ = ("angle", "hinge", "focal_length", "cull_backface")
+    CHANNELS = ("angle", "translate_x", "translate_y", "translate_z", "roll", "bend")
+    __slots__ = CHANNELS + ("hinge", "focal_length", "cull_backface")
 
     def __init__(
         self,
         *,
         angle: Optional[Sequence[ScalarKeyframe]] = None,
+        translate_x: Optional[Sequence[ScalarKeyframe]] = None,
+        translate_y: Optional[Sequence[ScalarKeyframe]] = None,
+        translate_z: Optional[Sequence[ScalarKeyframe]] = None,
+        roll: Optional[Sequence[ScalarKeyframe]] = None,
+        bend: Optional[Sequence[ScalarKeyframe]] = None,
         hinge: str = "right",
         focal_length: float = DEFAULT_PAGE_FOCAL_LENGTH,
         cull_backface: bool = True,
@@ -1228,12 +1239,17 @@ class PageTurnAnimation:
                 )
             )
         self.angle = list(angle) if angle else None
+        self.translate_x = list(translate_x) if translate_x else None
+        self.translate_y = list(translate_y) if translate_y else None
+        self.translate_z = list(translate_z) if translate_z else None
+        self.roll = list(roll) if roll else None
+        self.bend = list(bend) if bend else None
         self.hinge = hinge
         self.focal_length = float(focal_length)
         self.cull_backface = bool(cull_backface)
 
     def is_empty(self) -> bool:
-        return not self.angle
+        return not any(getattr(self, name) for name in self.CHANNELS)
 
     def reversed_angle(self, duration_frames: int) -> List[ScalarKeyframe]:
         """``angle`` played backwards across the clip's visible frames."""
@@ -1271,7 +1287,7 @@ def page_focal_length_for_clearance(
 ) -> float:
     """Lengthen *focal_length* until the swinging page clears the camera.
 
-    The page hinges on a vertical edge and rotates about Y, which maps ``x``
+    For a rigid book page, the hinge rotates about Y, which maps ``x``
     into ``z`` and leaves ``y`` alone — so the *whole* swing happens within
     ``plane_width`` of the pivot, and the free edge reaches its closest
     approach to the camera at 90°, at ``fitted_distance - plane_width``.
@@ -1291,6 +1307,8 @@ def page_focal_length_for_clearance(
     factor and leaves the resting frame pixel-identical. The only cost is a
     gentler fold, and only for pages wide enough to need it.
 
+    For a flip chart use height in place of width. For a moving page use
+    its full reach, including any additional travel toward the camera.
     Returns *focal_length* unchanged when there is already enough room.
     """
     if focal_length <= 0:
@@ -1406,6 +1424,28 @@ def _page_motion_keyframes(
     return out
 
 
+def _page_swing_reach(
+    animation: PageTurnAnimation,
+    motion: Dict[str, List[ScalarKeyframe]],
+    span: float,
+    cross_span: float,
+) -> float:
+    """Bound the closest approach to the camera, including local motion."""
+    def peak(keys: Optional[List[ScalarKeyframe]], default: float = 0.0) -> float:
+        return max((abs(value) for _, value in keys or ()), default=default)
+
+    along, across = "center_x", "center_y"
+    if animation.hinge in ("top", "bottom"):
+        along, across = across, along
+    # The pivot stays half a span from the origin. Tilt can also bring part
+    # of the perpendicular extent into the swing, especially on tall photos.
+    tilt = min(90.0, peak(motion.get("angle")) + peak(animation.roll))
+    projection = math.sin(math.radians(tilt))
+    radius = peak(motion.get("size"), 1.0) * (span + cross_span * projection) / 2.0
+    pan = peak(motion.get(along)) + peak(motion.get(across)) * projection
+    return span / 2.0 + radius + pan + peak(animation.translate_z)
+
+
 def build_page_turn_graph(
     comp: Any,
     animation: PageTurnAnimation,
@@ -1420,9 +1460,9 @@ def build_page_turn_graph(
 
     The graph is::
 
-        MediaIn1 ─► Shape3D ─► [Transform3D] ─► Transform3D ─► Merge3D ─► Renderer3D ─► MediaOut1
-                   (material)   (Ken Burns)      (rotate Y)      ▲
-                                                             Camera3D
+        MediaIn1 ─► Shape3D ─► [Bender3D] ─► Transform3D ─► Transform3D ─► Merge3D ─► Renderer3D ─► MediaOut1
+                   (material)    (curl)      (Ken Burns)      (turn)         ▲
+                                                                         Camera3D
 
     The optional Ken Burns stage sits *before* the hinge rotation, in the
     plane's own local space, so a pan/zoom is baked into the plane exactly
@@ -1440,9 +1480,8 @@ def build_page_turn_graph(
       ``SizeLock`` cleared first, or they move together) to a unit-height
       rectangle matching the render aspect.
     * ``Renderer3D`` defaults its ``Width``/``Height`` to the *source* image
-      resolution, not the timeline's. That is what the rest of the pipeline
-      expects, so it is read back rather than overridden — but it means the
-      plane aspect has to be derived from the renderer, not assumed 16:9.
+      resolution, not the timeline's. Match the framing canvas when supplied,
+      then derive the plane aspect from the renderer, not an assumed 16:9.
 
     Get either wrong and the render still succeeds, it is just the wrong size
     — which looks like a mis-timed cut rather than a broken graph.
@@ -1452,6 +1491,7 @@ def build_page_turn_graph(
     media_in = _require_tool(comp, media_in_name)
     media_out = _require_tool(comp, media_out_name)
 
+    rebuilding = find_tool(comp, PAGE_TRANSFORM_NAME) is not None
     plane = find_or_add_tool(comp, SHAPE3D_TOOL, PAGE_PLANE_NAME, position=(1, 0))
     motion_xform = find_or_add_tool(
         comp, TRANSFORM3D_TOOL, PAGE_MOTION_TRANSFORM_NAME, position=(2, -1)
@@ -1461,10 +1501,29 @@ def build_page_turn_graph(
     merge = find_or_add_tool(comp, MERGE3D_TOOL, PAGE_MERGE_NAME, position=(3, 0))
     renderer = find_or_add_tool(comp, RENDERER3D_TOOL, PAGE_RENDERER_NAME, position=(4, 0))
 
+    def drive(
+        tool: Any, name: str, keys: Optional[List[ScalarKeyframe]], neutral: float = 0.0
+    ) -> None:
+        # A reused node can still have a spline from a different variation.
+        if rebuilding and (not keys or len(keys) == 1):
+            tool.ConnectInput(name, None)
+            if not keys:
+                tool.SetInput(name, neutral)
+        if keys:
+            set_scalar_keyframes(comp, tool, name, keys)
+
     connect(source or media_in, plane, PLANE_MATERIAL_INPUT)
+    sheet = plane
+    if animation.bend:
+        sheet = find_or_add_tool(comp, BENDER3D_TOOL, PAGE_BENDER_NAME, position=(1, -1))
+        connect(plane, sheet, SCENE_INPUT)
+        plane.SetInput(PLANE_SUBDIVISION_WIDTH, 32.0)
+        sheet.SetInput("Axis", 0.0)  # X: bend across the width of the sheet.
+        sheet.SetInput("Angle", 90.0)
+        drive(sheet, "Amount", animation.bend)
     # Ken Burns motion (if any) is baked into the plane before the hinge
     # rotation, in the plane's own local space — see _page_motion_keyframes.
-    connect(plane, motion_xform, SCENE_INPUT)
+    connect(sheet, motion_xform, SCENE_INPUT)
     connect(motion_xform, xform, SCENE_INPUT)
     connect(xform, merge, MERGE3D_SCENE_INPUT_1)
     connect(camera, merge, MERGE3D_SCENE_INPUT_2)
@@ -1493,20 +1552,15 @@ def build_page_turn_graph(
         if motion is not None and not motion.is_empty()
         else {}
     )
-    if motion_keys.get("size"):
-        set_scalar_keyframes(comp, motion_xform, TRANSFORM3D_SCALE_X, motion_keys["size"])
-        set_scalar_keyframes(comp, motion_xform, TRANSFORM3D_SCALE_Y, motion_keys["size"])
-    if motion_keys.get("center_x"):
-        set_scalar_keyframes(
-            comp, motion_xform, TRANSFORM3D_TRANSLATE_X, motion_keys["center_x"]
-        )
-    if motion_keys.get("center_y"):
-        set_scalar_keyframes(
-            comp, motion_xform, TRANSFORM3D_TRANSLATE_Y, motion_keys["center_y"]
-        )
-    if motion_keys.get("angle"):
-        set_scalar_keyframes(comp, motion_xform, TRANSFORM3D_ROTATE_Z, motion_keys["angle"])
+    drive(motion_xform, TRANSFORM3D_SCALE_X, motion_keys.get("size"), 1.0)
+    drive(motion_xform, TRANSFORM3D_SCALE_Y, motion_keys.get("size"), 1.0)
+    drive(motion_xform, TRANSFORM3D_TRANSLATE_X, motion_keys.get("center_x"))
+    drive(motion_xform, TRANSFORM3D_TRANSLATE_Y, motion_keys.get("center_y"))
+    drive(motion_xform, TRANSFORM3D_ROTATE_Z, motion_keys.get("angle"))
 
+    horizontal = animation.hinge in ("top", "bottom")
+    span, cross_span = (plane_height, plane_width) if horizontal else (plane_width, plane_height)
+    reach = _page_swing_reach(animation, motion_keys, span, cross_span)
     camera.SetInput(CAMERA_FOCAL_LENGTH, animation.focal_length)
     aov = float(camera.GetInput(CAMERA_AOV) or 0.0)
     distance = camera_distance(plane_height, aov)
@@ -1514,7 +1568,7 @@ def build_page_turn_graph(
     # the gap by lengthening the lens, which moves the camera back without
     # changing what a resting page looks like.
     focal_length = page_focal_length_for_clearance(
-        animation.focal_length, distance, plane_width
+        animation.focal_length, distance, reach
     )
     if focal_length != animation.focal_length:
         camera.SetInput(CAMERA_FOCAL_LENGTH, focal_length)
@@ -1522,15 +1576,30 @@ def build_page_turn_graph(
         distance = camera_distance(plane_height, aov)
     camera.SetInput(TRANSFORM3D_TRANSLATE_Z, distance)
 
-    sign = 1.0 if animation.hinge == "right" else -1.0
-    xform.SetInput(TRANSFORM3D_PIVOT_X, sign * plane_width / 2.0)
-    entry_angle = page_entry_angle(plane_width, distance)
+    sign = 1.0 if animation.hinge in ("right", "top") else -1.0
+    pivot = sign * span / 2.0
+    xform.SetInput(TRANSFORM3D_PIVOT_X, 0.0 if horizontal else pivot)
+    xform.SetInput(TRANSFORM3D_PIVOT_Y, pivot if horizontal else 0.0)
+    # At entry all accents are neutral: use the actual pivot span, not
+    # the larger travel envelope used for camera clearance.
+    entry_angle = page_entry_angle(span, distance)
     angle = fit_angles_to_frame(animation.angle or [], entry_angle)
-    if angle:
-        set_scalar_keyframes(comp, xform, TRANSFORM3D_ROTATE_Y, angle)
+    drive(xform, TRANSFORM3D_ROTATE_X, angle if horizontal else None)
+    drive(xform, TRANSFORM3D_ROTATE_Y, None if horizontal else angle)
+    drive(xform, TRANSFORM3D_ROTATE_Z, animation.roll)
+    drive(
+        xform, TRANSFORM3D_TRANSLATE_X,
+        [(frame, x * plane_width) for frame, x in animation.translate_x or ()],
+    )
+    drive(
+        xform, TRANSFORM3D_TRANSLATE_Y,
+        [(frame, y * plane_height) for frame, y in animation.translate_y or ()],
+    )
+    drive(xform, TRANSFORM3D_TRANSLATE_Z, animation.translate_z)
 
     return {
         "plane": plane,
+        "bender": sheet if animation.bend else None,
         "motion_transform": motion_xform,
         "transform": xform,
         "camera": camera,
