@@ -26,7 +26,7 @@ classifiers = [
 # the UI and timeline builder run in the pinned sidecar. Keeping the builder
 # stdlib-only lets its test suite run with no Resolve or ML dependencies. All
 # heavy work is *analysis*, which happens ahead of the build in a sidecar
-# venv and reaches the builder as plain numbers in the project JSON.
+# venv and reaches the builder as plain numbers in JSON sidecars.
 dependencies = []
 
 [project.optional-dependencies]

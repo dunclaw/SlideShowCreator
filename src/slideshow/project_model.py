@@ -474,9 +474,9 @@ class AudioSettings:
                     sorted(SNAP_TARGETS), self.snap_to
                 )
             )
-        if self.tolerance_seconds < 0:
+        if not math.isfinite(self.tolerance_seconds) or self.tolerance_seconds < 0:
             raise ValueError(
-                "AudioSettings.tolerance_seconds must be >= 0, got {0}".format(
+                "AudioSettings.tolerance_seconds must be >= 0 and finite, got {0}".format(
                     self.tolerance_seconds
                 )
             )
@@ -837,10 +837,13 @@ class SlideshowProject:
             )
         if (
             self.target_total_duration_seconds is not None
-            and self.target_total_duration_seconds <= 0
+            and (
+                not math.isfinite(self.target_total_duration_seconds)
+                or self.target_total_duration_seconds <= 0
+            )
         ):
             problems.append(
-                "target_total_duration_seconds must be > 0 or None (got {0})".format(
+                "target_total_duration_seconds must be finite and > 0 or None (got {0})".format(
                     self.target_total_duration_seconds
                 )
             )

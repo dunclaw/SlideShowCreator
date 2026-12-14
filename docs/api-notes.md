@@ -254,6 +254,31 @@ Tracks must also exist before you place onto them: `trackIndex: 2` on a
 timeline with a single video track is not self-creating. Call
 `Timeline.AddTrack("video")` until `GetTrackCount("video")` is high enough.
 
+### A1 soundtrack and timing
+
+`slideshow.audio_analysis.analyze_soundtrack(AudioSettings(...))` runs in
+the sidecar. The versioned JSON contains a SHA-256 of the source file,
+duration, BPM and sorted beat, estimated downbeat and onset times in seconds.
+The builder only reads it when sync is enabled; no audio packages are
+imported to rebuild. `plan_layout` takes the selected `sync_points_seconds`,
+not a file path. After overlap clamping, the full slide budget is the
+requested target plus the overlaps. Each snap trades whole frames between
+the two neighbours so later boundaries and the show end do not drift.
+Motion samples the resulting slide span, not the original duration.
+
+Resolve 20's scripting reference exposes no audio fade setter. For overlong
+music `Soundtrack.playback_path` therefore streams out a persistent PCM WAV
+with a linear fade, keyed by source content and output sample count. The
+builder imports or reuses that WAV and appends the full item with
+`mediaType: 2`, `trackIndex: 1`, `recordFrame: timeline.GetStartFrame()`.
+It creates stereo A1 if necessary. `BuildResult.soundtrack_item` is separate
+from the slide-indexed media and segment-indexed timeline items.
+
+Checked in Resolve at 24 fps with three 2-second stills and two 12-frame
+dissolves: V1 and A1 both spanned frames 0..120 relative to frame 86400;
+the V2 overlaps were 32..44 and 69..81, centred on the cached hits at
+frames 38 and 75. The 48 kHz WAV had 240,000 sample frames.
+
 ### Fusion tools used by the transition applier
 
 The graph the applier builds per clip, inserting only what the merged plan

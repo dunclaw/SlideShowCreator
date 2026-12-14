@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+import wave
 from unittest.mock import MagicMock
 
 import pytest
@@ -19,6 +20,7 @@ if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
 from slideshow import timeline_builder as tb
+from slideshow import audio_analysis
 from slideshow.layout import (
     LOWER_TRACK,
     PlacedClip,
@@ -27,6 +29,7 @@ from slideshow.layout import (
     TimelineLayout,
 )
 from slideshow.project_model import (
+    AudioSettings,
     FramingSettings,
     MediaItem,
     MotionChoice,
@@ -194,9 +197,11 @@ def test_motion_is_sliced_with_interpolated_values_for_each_segment():
         index=1,
         track_index=1,
         record_frame=96,
-        length_frames=72,
+        length_frames=68,
         segment=SEGMENT_BODY,
     )
+    # The fitted slide is four frames shorter than the project default.
+    layout.clips = [head, body]
 
     head_motion = tb.TimelineBuilder._motion_for_segment(
         project, layout, head, fps=24.0
@@ -210,7 +215,8 @@ def test_motion_is_sliced_with_interpolated_values_for_each_segment():
     assert head_motion.center[0][0] == 0
     assert head_motion.center[-1][0] == 24
     assert body_motion.center[0][0] == 0
-    assert body_motion.center[-1][0] == 72
+    assert body_motion.center[-1][0] == 68
+    assert head_motion.center[-1][1] == body_motion.center[0][1]
     assert head_motion.center[0][1][0] > body_motion.center[0][1][0] > 0.5
     assert body_motion.center[-1][1] == pytest.approx((0.5, 0.5))
 
@@ -423,6 +429,59 @@ def test_overlapping_build_offsets_record_frames_by_timeline_start():
     assert [i["recordFrame"] for i in infos] == [
         86400, 86472, 86496, 86544, 86568
     ]
+
+
+@pytest.fixture
+def music_path(tmp_path):
+    path = tmp_path / "music.wav"
+    with wave.open(str(path), "wb") as music:
+        music.setparams((1, 2, 8000, 0, "NONE", ""))
+        music.writeframes(b"\0\0" * 32000)
+    return path
+
+
+def test_cached_music_drives_video_placement_and_has_its_own_a1_item(music_path, monkeypatch):
+    ctx, _, mp, _, timeline = _wire_mock_context()
+    timeline.GetStartFrame.return_value = 86400
+    timeline.GetTrackCount.side_effect = lambda kind: 2 if kind == "video" else 0
+    _serve_one_at_a_time(mp, _mock_media(["a.jpg", "b.jpg", "music.wav"]))
+    project = _overlap_project(2)
+    project.audio = AudioSettings(str(music_path), beat_sync_enabled=True, snap_to="onset")
+    with pytest.raises(ValueError, match="Cannot read beat cache"):
+        tb.TimelineBuilder(project, context=ctx).build()
+    mp.ImportMedia.assert_not_called()
+    mp.CreateEmptyTimeline.assert_not_called()
+    analysis = audio_analysis.AudioAnalysis(4, 120, [3.5], [3.5], [3.25])
+    monkeypatch.setattr(audio_analysis, "_analyze", lambda track: analysis)
+    audio_analysis.analyze_soundtrack(project.audio)
+    monkeypatch.setattr(audio_analysis, "_analyze", lambda track: pytest.fail("reanalyzed"))
+    result = tb.TimelineBuilder(project, context=ctx).build()
+    infos = [call.args[0][0] for call in mp.AppendToTimeline.call_args_list]
+    assert [i["recordFrame"] for i in infos[:-1]] == [86400, 86466, 86490]
+    assert result.layout.total_frames == 168
+    timeline.AddTrack.assert_called_once_with("audio", "stereo")
+    assert infos[-1] == {
+        "mediaPoolItem": mp._served[2], "mediaType": 2, "trackIndex": 1, "recordFrame": 86400
+    }
+    assert mp.ImportMedia.call_args.args[0] == [music_path.as_posix()]
+    assert result.soundtrack_item is not None
+    assert result.media_items == mp._served[:2]
+    assert len(result.timeline_items) == len(result.layout.clips) == 3
+    mp._served[2].ClearMarkInOut.assert_not_called()
+
+
+def test_flat_build_fades_music_to_fitted_length_without_beat_cache(music_path):
+    ctx, _, mp, _, timeline = _wire_mock_context()
+    _serve_one_at_a_time(mp, _mock_media(["a.jpg", "b.jpg", "music.wav"]))
+    project = _overlap_project(2)
+    project.soundtrack_path = str(music_path)
+    project.target_total_duration_seconds = 3
+    result = tb.TimelineBuilder(project, context=ctx, overlap=False).build()
+    assert [clip.length_frames for clip in result.layout.clips] == [36, 36]
+    timeline.AddTrack.assert_not_called()
+    with wave.open(mp.ImportMedia.call_args.args[0][0], "rb") as faded:
+        assert faded.getnframes() == 24000
+    assert mp.AppendToTimeline.call_args.args[0][0]["mediaType"] == 2
 
 
 def test_overlapping_build_tolerates_unreadable_start_frame():

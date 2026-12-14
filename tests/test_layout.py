@@ -26,7 +26,7 @@ from slideshow.layout import (
     plan_layout,
     seconds_to_frames,
 )
-from slideshow.project_model import MediaItem, SlideshowProject, TransitionChoice
+from slideshow.project_model import AudioSettings, MediaItem, SlideshowProject, TransitionChoice
 
 
 def _project(count=3, *, duration=4.0, transition="dissolve", frames=24):
@@ -115,6 +115,69 @@ def test_clips_overlap_by_transition_duration():
     assert _slide_starts(layout) == [0, 72, 144]
     # 3 * 96 - 2 * 24
     assert layout.total_frames == 240
+
+
+def test_fit_then_snap_moves_centres_without_drift_or_changing_overlap():
+    project = _project(3, duration=2, frames=4)
+    project.target_total_duration_seconds = 5.8
+    project.audio = AudioSettings("track.wav", beat_sync_enabled=True)
+    project.items[0].outgoing_transition = TransitionChoice("page_turn_away", 4)
+    before = project.to_dict()
+    layout = plan_layout(
+        project, fps=10, sync_points_seconds=[1.9, 2.1, 4.0],
+        prefers_outgoing_on_top=lambda choice: choice.kind == "page_turn_away",
+    )
+    # Fitted centres 20, 38 -> 19 (earlier on a tie), 40.
+    assert _slide_lengths(layout) == [21, 25, 20]
+    assert _slide_starts(layout) == [0, 17, 38]
+    assert [(c.record_frame, c.length_frames) for c in layout.clips if c.track_index == 2] == [
+        (17, 4), (38, 4)
+    ]
+    lower = [c for c in layout.clips if c.track_index == 1]
+    assert all(a.record_end_frame == b.record_frame for a, b in zip(lower, lower[1:]))
+    assert layout.total_frames == 58
+    assert project.to_dict() == before
+
+
+def test_cut_snapping_checks_hit_and_whole_frame_tolerance_and_is_opt_in():
+    project = _project(4, duration=2)
+    project.audio = AudioSettings("track.wav", tolerance_seconds=0.17)
+    args = dict(fps=10, force_cuts=True, sync_points_seconds=[2.18, 4.16, 5.9])
+    assert _slide_starts(plan_layout(project, **args)) == [0, 20, 40, 60]
+    project.audio.beat_sync_enabled = True
+    # First hit outside tolerance; second inside but rounds to a forbidden shift.
+    assert _slide_starts(plan_layout(project, **args)) == [0, 20, 40, 59]
+
+
+def test_snap_cannot_erase_the_visible_frame_or_exceed_source_length():
+    project = _project(3, duration=2, frames=4)
+    project.audio = AudioSettings("track.wav", beat_sync_enabled=True, tolerance_seconds=1)
+    layout = plan_layout(
+        project, fps=10, source_frames=[20, 9, None], sync_points_seconds=[1.9, 2.2]
+    )
+    # The middle slide has one frame to itself. Neither neighbour may take it.
+    assert _slide_lengths(layout) == [20, 9, 20]
+    assert _slide_leads(layout, 1) == (4, 4)
+    layout = plan_layout(
+        project, fps=10, source_frames=[20, None, None], sync_points_seconds=[1.9]
+    )
+    assert _slide_lengths(layout) == [20, 20, 20]
+
+
+def test_fit_preserves_locks_redistributes_capped_shares_and_rejects_impossible_target():
+    project = _project(4, duration=2, frames=4)
+    project.items[0].locked_duration = True
+    project.audio = AudioSettings("track.wav", beat_sync_enabled=True)
+    project.target_total_duration_seconds = 8.3
+    # 95 full frames: 20 locked, 22 capped, 53 shared with one spare frame.
+    layout = plan_layout(
+        project, fps=10, source_frames=[None, 22, None, None], sync_points_seconds=[1.7]
+    )
+    assert _slide_lengths(layout) == [20, 22, 27, 26]
+    assert layout.total_frames == 83
+    project.target_total_duration_seconds = 1
+    with pytest.raises(ValueError, match="Cannot fit"):
+        plan_layout(project, fps=10)
 
 
 def test_overlapping_slides_split_into_head_and_body():
