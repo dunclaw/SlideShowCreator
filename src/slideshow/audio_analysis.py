@@ -126,7 +126,11 @@ def _analyze(track: Soundtrack) -> AudioAnalysis:
 
 def analyze_soundtrack(settings: AudioSettings) -> AudioAnalysis:
     """Prepare playback media and reuse or refresh the versioned beat sidecar."""
-    track = Soundtrack(settings)
+    return analyze_track(Soundtrack(settings))
+
+
+def analyze_track(track: Soundtrack) -> AudioAnalysis:
+    """Use an already identified track without hashing the entire source again."""
     prepare_pcm(track)
     if track.cache.is_file():
         cached = _read_cache(track)

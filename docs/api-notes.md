@@ -276,6 +276,21 @@ timeline with a single video track is not self-creating. Call
 
 ### A1 soundtrack and timing
 
+The folder dialog uses `Fusion.RequestFile()` and prepares music on a sidecar
+worker. Neither Resolve handles nor UI objects go to the worker. In a native
+UIManager probe, a hidden button's `QueueEvent("Clicked", {})` delivered
+successive callbacks on the dispatcher thread; a custom window event did not.
+`MusicControls` queues one such click at a time only while work is pending.
+Closing discards the continuation, and builds check `Project.GetUniqueId()`
+again before saving and accessing the media pool.
+
+The worker uses `plan_timeline` with the project's frame rate and unbounded
+stills to render the fade before any imports. The builder still plans against
+the imported media, but consumes the prepared path and hits without rehashing
+the source or writing audio on the UI thread. The saved `analysis_cache_path`
+points into the per-user `SlideShowCreator/music` directory, not the source
+folder or a replaceable sidecar installation.
+
 `slideshow.audio_analysis.analyze_soundtrack(AudioSettings(...))` runs in
 the sidecar. The versioned JSON contains a SHA-256 of the source file,
 duration, BPM and sorted beat, estimated downbeat and onset times in seconds.

@@ -2,8 +2,8 @@
 
 A DaVinci Resolve slideshow creator with a native UI Manager dialog launched
 from Resolve's Scripts menu. Inspired by Windows Movie Maker, with rich
-Fusion-driven transitions. The builder and CLI also support soundtracks, beat
-sync and total-duration fitting. Music controls in the dialog are still planned.
+Fusion-driven transitions. Choose a soundtrack, fit the slideshow to its
+length and optionally align transitions to the music.
 
 ## Goals
 
@@ -60,39 +60,99 @@ into your system Python.
 
 ## Use inside Resolve
 
-Browse to an image folder, set seconds per slide, choose a transition, enter
-a timeline name, then click **Create timeline**.
+Browse to an image folder, choose the default seconds per photo, a transition
+and a timeline name, then click **Create timeline**. For a simple slideshow
+you can leave all the other fields alone.
+
+- **Photo** lists the images in order. Select one to edit it. Changes stay
+  with that file as you switch photos; there's no Apply step. If you paste a
+  folder path, press Enter. Click **Refresh** after adding or removing photos.
+- **Fixed seconds** sets a time for just that photo. Erase the value to use
+  the default again.
+- **Caption** adds editable text at the top, center or bottom. **Show for (s)**
+  counts from the start of the photo. Leave it blank for the whole photo;
+  the next caption takes over if photos overlap. **Clear** removes the caption
+  without changing the photo's time.
+- **Total length** accepts seconds (`90`) or minutes and seconds (`1:30`).
+  It includes transitions and adjusts only photos without a fixed time.
+  If it can't fit, change the total or clear some fixed times before retrying.
 
 Images in the folder are sorted alphabetically; subfolders are not scanned.
 Supported extensions: JPG/JPEG, PNG, TIF/TIFF, BMP, WebP, HEIC (actual import
-support depends on Resolve). **Auto** favors dissolves and fades, avoids
-repeating adjacent effects, and reserves flourishes like page turns for
-longer stills. The transition selector doesn't turn on slide motion.
+support depends on Resolve).
 
-For 3D turns, `page_turn` lays down the incoming photo and `page_turn_away`
-lifts the outgoing photo. `page_turn_slide` adds diagonal travel,
-`page_turn_zoom` brings the page toward the camera, `flip_chart` swings down
-from the top, `page_turn_roll` tilts the page, and `page_curl` bends the
-sheet. These movements settle before the cut without changing the photo's
-framing or its ongoing pan and zoom.
+### Look
 
-The project JSON stores an integer `seed` (default `0`, including older
-projects). Rebuilding the same project with the same media and frame rate
-repeats the mix; change the seed for a different mix. Set `default_motion.kind`
-to `auto` for pans and zooms on stills of at least one second. Auto leaves
-video motion alone and uses gentler transitions on either side of video.
-Explicit transitions and motions override Auto.
+The defaults show the whole photo without motion, leave the bars transparent
+and dissolve between slides. You can change the look for the whole show:
+
+- **Framing:** **Fit** keeps the whole photo. **Fill** crops the edges to
+  cover the frame. Choose a **Background** for uncovered areas: transparent,
+  a solid color, a blurred copy of the photo or earlier photos. Use the color
+  picker to choose the solid color or the base beneath earlier photos. Fill needs
+  no background unless you tilt prints with **Stack photos** or **Throw a print**.
+- **Motion:** **Auto** mixes pans and zooms on stills of at least one second.
+  Choose **Pan**, **Zoom in** or **Zoom out** to set the direction yourself.
+  **Center** zooms straight in or out. **Intensity** runs from gentle (50%)
+  to strong (200%); 100% is the usual amount of movement.
+- **Transition:** **Auto (mix)** favors dissolves and fades, avoids repeating
+  adjacent effects and reserves flourishes like page turns for longer stills.
+  It doesn't turn on slide motion. **Automatic** length follows the slide
+  length. **Fixed** requests a positive whole number of frames; short slides
+  can reduce the overlap. Choose **None (hard cuts)** for no overlap.
+- **Variation:** change this number for a different Auto mix or different
+  print tilts. Reuse it with the same photos, settings and frame rate to
+  repeat the result. This is the project's `seed` (default `0`).
+
+For 3D turns, **Page turn (lay down)** brings in the next photo and
+**Page turn (lift away)** lifts the outgoing photo. Try a page turn with
+a diagonal slide, a zoom toward the camera or a tilt. **Flip chart** swings
+down from the top and **Page curl** bends the sheet. These movements settle
+before the cut without changing the photo's framing or ongoing pan and zoom.
+
+In project JSON, `default_motion.kind` and `default_transition.kind` can
+each be `auto`. Auto leaves video motion alone and uses gentler transitions
+on either side of video. Explicit transitions and motions override Auto.
 
 Check **Stack photos** to give each print a small tilt, offset and scale.
-Choose **throw** for a diagonal toss that overshoots and settles. Without
+Choose **Throw a print** for a diagonal toss that overshoots and settles. Without
 the checkbox, only photos arriving by throw receive a pose. Auto never
 selects throw. Poses use the same project `seed` independently of Auto.
 
-The checkbox saves `framing.stacked: true` and `framing.backdrop: "accumulate"`.
+The checkbox selects **Earlier photos** and saves `framing.stacked: true`
+and `framing.backdrop: "accumulate"`. Choose **Earlier photos** without
+checking the box to keep previous photos without tilting every print.
 Accumulate keeps up to eight earlier photos over `framing.backdrop_color`
 (black by default), excluding photos that moved or faded away. In JSON
 you can choose another backdrop independently of the poses. Old projects
 keep their original framing.
+
+### Adding music
+
+Use **Choose music...** for one local track (for example WAV, MP3 or FLAC).
+The dialog shows its duration. **Clear** returns to a silent slideshow.
+Music starts with the first photo on A1. Short tracks end naturally; longer
+tracks are trimmed with a one-second fade. The original file is unchanged.
+
+- **Fit slides to music** adjusts photos without fixed times to end with the
+  song. Leave **Total length** blank when fitting. For a different length,
+  turn off fitting and enter your own total. If the song is too short,
+  shorten the transitions or clear some fixed times.
+- **Align cuts to** moves cuts or transition centers to nearby **Beats**,
+  **Downbeats** (estimated first beats of 4/4 bars) or **Onsets** (the start
+  of sounds). **Max shift (s)** limits the change in seconds. With no safe
+  match, a cut stays put. Alignment never moves a cut next to a fixed-time
+  photo. You can combine alignment with fitting.
+- **Off** skips beat detection, even when fitting. With alignment on,
+  **Create timeline** analyzes the track and reports the tempo when found.
+  The first analysis can take a while. **Cancel and close** stops the build
+  during preparation; don't switch Resolve projects while building.
+
+Keep the original music file in place. `SlideShowCreator/music` in your local
+application data directory holds reusable analysis and any decoded or faded
+WAVs that Resolve links to directly. Do not delete those WAVs while in use.
+
+### Build records and troubleshooting
 
 Each build saves a `project.json` before modifying Resolve, under
 `SlideShowCreator/projects/<build-id>` in the user's local application data
@@ -160,8 +220,8 @@ to clips; run those only on a disposable timeline.
 
 ### Per-slide titles
 
-Attach a `TitleSpec` in Python or set the equivalent `title` object on a media
-item in project JSON. The folder dialog does not edit titles.
+The dialog saves each caption as a `TitleSpec`. You can also attach one in
+Python or set the equivalent `title` object on a media item in project JSON.
 
 ```python
 from slideshow.project_model import SlideshowProject, TitleSpec
@@ -220,7 +280,7 @@ cache: these decoded or faded copies are **linked Resolve media**, not
 temporary files. Rebuilds require only the original source, the prepared
 media and (for snapping) the JSON cache, not the audio extra.
 
-Still to come: per-clip motion controls (Ken Burns) and the music picker.
+Still to come: per-clip motion controls (Ken Burns).
 
 ## Target environment
 

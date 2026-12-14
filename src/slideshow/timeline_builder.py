@@ -24,6 +24,7 @@ import math
 import os
 from collections import deque
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from random import Random
 from typing import Any, List, Optional, Sequence, Tuple
 
@@ -43,6 +44,7 @@ from .layout import (
 )
 
 from .project_model import (
+    AudioSettings,
     FramingSettings,
     MediaItem,
     SlideshowProject,
@@ -426,6 +428,43 @@ def _incoming_on_top(layout: TimelineLayout, transition_index: int) -> bool:
     return incoming.track_index >= outgoing.track_index
 
 
+def plan_timeline(
+    project: SlideshowProject,
+    fps: float,
+    *,
+    media_types: Optional[Sequence[str]] = None,
+    source_frames: Optional[Sequence[Optional[int]]] = None,
+    overlap: bool = True,
+    hits: Sequence[float] = (),
+) -> Tuple[SlideshowProject, TimelineLayout]:
+    """Use the builder's exact timing for offline still-folder preparation too."""
+    project = resolve_auto(project, fps=fps, media_types=media_types)
+    return project, plan_layout(
+        project,
+        fps=fps,
+        source_frames=source_frames,
+        overlap=overlap,
+        prefers_outgoing_on_top=wants_outgoing_on_top,
+        resolve_duration=resolve_duration_frames,
+        sync_points_seconds=hits,
+    )
+
+
+@dataclass(frozen=True)
+class PreparedSoundtrack:
+    """Playback media and validated hits produced together by the dialog worker."""
+
+    settings: AudioSettings
+    hits: Sequence[float]
+    path: Path
+    timeline_seconds: float
+
+    def playback_path(self, seconds: float) -> Path:
+        if seconds != self.timeline_seconds:
+            raise ValueError("Timeline timing changed after preparing music. Please try again.")
+        return self.path
+
+
 @dataclass
 class BuildResult:
     """What a build produced, so callers can inspect or extend it.
@@ -482,6 +521,7 @@ class TimelineBuilder:
         overlap: bool = True,
         apply_transitions: bool = True,
         respect_source_length: bool = True,
+        prepared_soundtrack: Optional[PreparedSoundtrack] = None,
     ) -> None:
         self.project = project
         self.context = context or ResolveContext()
@@ -489,6 +529,7 @@ class TimelineBuilder:
         self.overlap = overlap
         self.apply_transitions = apply_transitions
         self.respect_source_length = respect_source_length
+        self.prepared_soundtrack = prepared_soundtrack
 
     # -- shared setup ------------------------------------------------------ #
 
@@ -531,7 +572,7 @@ class TimelineBuilder:
         media_items: List[Any],
         fps: float,
         resolve_project: Any,
-        track: Optional[Soundtrack],
+        track: Optional[Soundtrack | PreparedSoundtrack],
         hits: Sequence[float],
     ) -> BuildResult:
         media_types = [_media_type(mpi) for mpi in media_items]
@@ -541,15 +582,13 @@ class TimelineBuilder:
                 _source_frame_count(mpi, kind) for mpi, kind in zip(media_items, media_types)
             ]
 
-        project = resolve_auto(self.project, fps=fps, media_types=media_types)
-        layout = plan_layout(
-            project,
-            fps=fps,
+        project, layout = plan_timeline(
+            self.project,
+            fps,
+            media_types=media_types,
             source_frames=source_frames,
             overlap=self.overlap,
-            prefers_outgoing_on_top=wants_outgoing_on_top,
-            resolve_duration=resolve_duration_frames,
-            sync_points_seconds=hits,
+            hits=hits,
         )
 
         music = None
@@ -879,10 +918,14 @@ class TimelineBuilder:
         has_titles = validate_titles(self.project.items)
 
         # Reject stale/missing analysis before changing Resolve's media pool.
-        track = None
+        track: Soundtrack | PreparedSoundtrack | None = self.prepared_soundtrack
         hits: Sequence[float] = ()
         audio = self.project.audio
-        if audio is not None:
+        if track is not None:
+            if track.settings != audio:
+                raise ValueError("Music settings changed after preparation. Please try again.")
+            hits = track.hits
+        elif audio is not None:
             track = Soundtrack(audio)
             if audio.beat_sync_enabled:
                 hits = load_analysis(track).hits(audio.snap_to)
@@ -916,6 +959,8 @@ __all__ = [
     "SEGMENT_TAIL",
     "SEGMENT_WHOLE",
     "BuildResult",
+    "PreparedSoundtrack",
     "TimelineBuilder",
     "build_slideshow",
+    "plan_timeline",
 ]

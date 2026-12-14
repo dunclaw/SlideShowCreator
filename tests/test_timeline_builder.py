@@ -38,6 +38,7 @@ from slideshow.project_model import (
     TransitionChoice,
 )
 from slideshow.resolve_bridge import ResolveContext
+from slideshow.resolve_music import prepare_music
 
 
 # --------------------------------------------------------------------------- #
@@ -872,7 +873,7 @@ def test_v1_stays_gapless_when_sides_are_mixed():
     assert (middle.lead_in_frames, middle.lead_out_frames) == (24, 24)
 
 
-def _build_framed(project, *, titles=()):
+def _build_framed(project, *, titles=(), prepared_soundtrack=None):
     ctx, settings, mp, _, timeline = _wire_mock_context()
     timeline.InsertFusionTitleIntoTimeline.side_effect = titles
     settings.GetSetting.side_effect = {
@@ -896,7 +897,9 @@ def _build_framed(project, *, titles=()):
         return [item]
 
     mp.AppendToTimeline.side_effect = append
-    return tb.TimelineBuilder(project, context=ctx).build()
+    return tb.TimelineBuilder(
+        project, context=ctx, prepared_soundtrack=prepared_soundtrack
+    ).build()
 
 
 def test_auto_mix_drives_duration_layering_split_motion_and_accumulated_pose(
@@ -911,13 +914,14 @@ def test_auto_mix_drives_duration_layering_split_motion_and_accumulated_pose(
     project.audio = AudioSettings(str(music_path), beat_sync_enabled=True)
     analysis = audio_analysis.AudioAnalysis(4, 120, [3.75], [], [])
     monkeypatch.setattr(audio_analysis, "_analyze", lambda track: analysis)
-    audio_analysis.analyze_soundtrack(project.audio)
     project.items[1].title = TitleSpec("Middle")
+    _, prepared = prepare_music(project.audio, music_path.parent / "cache", project=project, fps=24)
+    monkeypatch.setattr(tb, "Soundtrack", lambda audio: pytest.fail("Rehashed music during build"))
     saved = project.to_json()
     # Fit to 120 frames each, then snap the dissolve centre from 96 to 90.
     # The title now starts six frames earlier and spans head, body and peel.
     title, _ = _text_plus_item(start=66, duration=126)
-    result = _build_framed(project, titles=[title])
+    result = _build_framed(project, titles=[title], prepared_soundtrack=prepared)
 
     assert project.to_json() == saved
     assert result.layout.total_frames == 252
