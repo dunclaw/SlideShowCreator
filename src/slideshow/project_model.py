@@ -8,6 +8,7 @@ Top-level shape::
 
     SlideshowProject
     ├── name
+    ├── seed: int                         # reproducible Auto choices
     ├── default_item_duration_seconds      # used by items without an override
     ├── default_transition: TransitionChoice
     ├── default_motion: MotionChoice
@@ -26,8 +27,8 @@ A media item carries **both** a transition (how it gives way to the next
 clip) and a motion (animation applied for ~the entire duration of the
 item — Movie-Maker-style pan / zoom). They're independent: an item can
 have a zoom-in motion AND a cross-fade outgoing transition. Motions are
-typically only meaningful for still images; the builder skips them on
-video clips.
+typically only meaningful for still images; Auto skips them on video
+clips, but explicit choices still apply.
 
 Transitions are attached to the *outgoing* edge of each item. Item N's
 ``outgoing_transition`` describes how N transitions into N+1. The last
@@ -268,8 +269,8 @@ class MotionChoice:
     without exploding the type system:
 
     * ``kind``: one of :data:`MOTION_KINDS`.
-    * ``direction``: one of :data:`MOTION_DIRECTIONS`. Ignored when
-      ``kind`` is ``"none"`` or ``"auto"``.
+    * ``direction``: one of :data:`MOTION_DIRECTIONS`. Ignored for ``"none"``.
+      Auto picks a direction unless given a non-centre bias.
     * ``zoom_amount``: how much to zoom over the clip's duration, as a
       fraction (``0.15`` = 15%). Used by ``pan`` (slight zoom to mask
       the pan's empty edges) and by ``zoom_in`` / ``zoom_out``.
@@ -351,7 +352,9 @@ class MotionChoice:
         if duration_frames <= 0 or self.kind == "none":
             return TransformAnimation()
 
-        kind = "zoom_in" if self.kind == "auto" else self.kind
+        if self.kind == "auto":
+            raise ValueError("'auto' motion must be resolved by the auto-mix planner first.")
+        kind = self.kind
         duration = max(1, int(duration_frames))
         center = None
         size = None
@@ -610,8 +613,7 @@ class MediaItem:
     * ``title``: optional :class:`TitleSpec` overlay.
     * ``motion``: optional :class:`MotionChoice` per-clip animation
       (Movie-Maker-style pan / zoom). ``None`` means "use the
-      slideshow's default_motion". Builder typically skips motion on
-      video clips even if one is set.
+      slideshow's default_motion". Auto leaves video clips static.
     * ``outgoing_transition``: how this item transitions into the next.
       ``None`` means "use the slideshow's default_transition".
     * ``locked_duration``: when ``True``, bulk-duration adjustment leaves
@@ -726,6 +728,11 @@ class SlideshowProject:
     #: Scaling happens once, in :meth:`motion_for`, so every caller (the
     #: timeline builder, tests, previews) sees the already-scaled motion.
     motion_intensity: float = 1.0
+    seed: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.seed, int) or isinstance(self.seed, bool):
+            raise ValueError("SlideshowProject.seed must be an integer.")
 
     @property
     def soundtrack_path(self) -> Optional[str]:
@@ -750,6 +757,7 @@ class SlideshowProject:
         default_transition: Optional[TransitionChoice] = None,
         default_motion: Optional[MotionChoice] = None,
         motion_intensity: float = 1.0,
+        seed: int = 0,
     ) -> "SlideshowProject":
         return cls(
             name=name,
@@ -766,6 +774,7 @@ class SlideshowProject:
                 else MotionChoice(kind="none")
             ),
             motion_intensity=motion_intensity,
+            seed=seed,
         )
 
     def effective_duration(self, item: MediaItem) -> float:
@@ -859,6 +868,7 @@ class SlideshowProject:
         return {
             "schema_version": PROJECT_SCHEMA_VERSION,
             "name": self.name,
+            "seed": self.seed,
             "default_item_duration_seconds": float(
                 self.default_item_duration_seconds
             ),
@@ -903,6 +913,7 @@ class SlideshowProject:
         items_data = data.get("items") or []
         return cls(
             name=str(data.get("name", "Slideshow")),
+            seed=data.get("seed", 0),
             items=[MediaItem.from_dict(d) for d in items_data],
             default_item_duration_seconds=float(
                 data.get("default_item_duration_seconds", 4.0)

@@ -128,11 +128,14 @@ def dialog(images, monkeypatch, tmp_path):
 
 
 def test_build_saves_json_before_using_existing_builder(dialog, monkeypatch, tmp_path):
+    dialog.items["Transition"].CurrentIndex = dialog.transition_kinds.index("auto")
+
     def build(project, context):
         records = list((tmp_path / "records").glob("*/project.json"))
         assert len(records) == 1
         saved = SlideshowProject.load_from_file(str(records[0]))
         assert saved.to_dict() == project.to_dict()
+        assert saved.default_transition.kind == "auto"
         assert context.resolve is dialog.context.resolve
         assert not dialog.items["Build"].Enabled
         return SimpleNamespace(timeline=SimpleNamespace(GetName=lambda: project.name))

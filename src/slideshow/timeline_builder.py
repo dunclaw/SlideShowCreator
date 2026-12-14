@@ -22,6 +22,7 @@ import os
 from dataclasses import dataclass, field, replace
 from typing import Any, List, Optional, Sequence, Tuple
 
+from .auto_mix import resolve_auto
 from .fusion_comps import ACCUMULATE_MAX_DEPTH
 from .layout import (
     LOWER_TRACK,
@@ -39,7 +40,6 @@ from .project_model import (
     FramingSettings,
     MediaItem,
     SlideshowProject,
-    TransitionChoice,
 )
 from .resolve_bridge import ResolveContext
 from .transitions import (
@@ -54,11 +54,6 @@ from .transitions import (
 
 
 DEFAULT_TIMELINE_FPS = 24.0
-
-#: ``kind="auto"`` needs the auto-mix planner, which doesn't exist yet. Until
-#: it does, an auto transition builds as this kind rather than failing the
-#: whole build.
-AUTO_FALLBACK_KIND = "dissolve"
 
 
 def _timeline_fps(project: Any, fallback: float = DEFAULT_TIMELINE_FPS) -> float:
@@ -220,7 +215,15 @@ def _import_media(media_pool: Any, paths: Sequence[str]) -> List[Any]:
     return ordered
 
 
-def _source_frame_count(media_pool_item: Any) -> Optional[int]:
+def _media_type(media_pool_item: Any) -> str:
+    """Read Resolve's clip type even when source length limits are disabled."""
+    try:
+        return (media_pool_item.GetClipProperty("Type") or "").lower()
+    except Exception:
+        return ""
+
+
+def _source_frame_count(media_pool_item: Any, clip_type: str) -> Optional[int]:
     """Frames available in the source media, or ``None`` for "unbounded".
 
     Stills are unbounded — they stretch to any timeline length — and Resolve
@@ -228,10 +231,6 @@ def _source_frame_count(media_pool_item: Any) -> Optional[int]:
     limit. Anything we can't read confidently is treated as unbounded too:
     over-trimming a clip is a worse failure than not trimming it.
     """
-    try:
-        clip_type = (media_pool_item.GetClipProperty("Type") or "").lower()
-    except Exception:
-        clip_type = ""
     if clip_type and clip_type != "video":
         return None
     try:
@@ -318,36 +317,6 @@ def _ensure_video_tracks(timeline: Any, count: int) -> None:
         existing = 1
     for _ in range(max(0, count - existing)):
         timeline.AddTrack("video")
-
-
-def _concrete_choice(choice: TransitionChoice) -> TransitionChoice:
-    """Substitute a concrete kind for ``auto`` until the auto planner lands."""
-    if choice.kind != "auto":
-        return choice
-    return TransitionChoice(
-        kind=AUTO_FALLBACK_KIND,
-        duration_frames=choice.duration_frames,
-        params=dict(choice.params),
-    )
-
-
-def _prefers_outgoing_on_top(choice: TransitionChoice) -> bool:
-    """Layout hook: does this boundary need the outgoing slide on V2?
-
-    Resolves ``auto`` first, so a layout decision and the plan built from it
-    can't disagree about which kind is actually running.
-    """
-    return wants_outgoing_on_top(_concrete_choice(choice))
-
-
-def _resolve_duration(choice: TransitionChoice, slide_frames: int) -> int:
-    """Layout hook: how long should this boundary's overlap be?
-
-    Resolves ``auto`` first for the same reason
-    :func:`_prefers_outgoing_on_top` does — the length has to come from the
-    kind that will actually run.
-    """
-    return resolve_duration_frames(_concrete_choice(choice), slide_frames)
 
 
 def _outgoing_stays_in_place(plan: Optional[TransitionPlan]) -> bool:
@@ -494,16 +463,20 @@ class TimelineBuilder:
         fps: float,
         resolve_project: Any,
     ) -> BuildResult:
+        media_types = [_media_type(mpi) for mpi in media_items]
         source_frames = None
         if self.respect_source_length:
-            source_frames = [_source_frame_count(mpi) for mpi in media_items]
+            source_frames = [
+                _source_frame_count(mpi, kind) for mpi, kind in zip(media_items, media_types)
+            ]
 
+        project = resolve_auto(self.project, fps=fps, media_types=media_types)
         layout = plan_layout(
-            self.project,
+            project,
             fps=fps,
             source_frames=source_frames,
-            prefers_outgoing_on_top=_prefers_outgoing_on_top,
-            resolve_duration=_resolve_duration,
+            prefers_outgoing_on_top=wants_outgoing_on_top,
+            resolve_duration=resolve_duration_frames,
         )
 
         timeline = media_pool.CreateEmptyTimeline(self.project.name)
@@ -547,7 +520,7 @@ class TimelineBuilder:
         )
 
         if self.apply_transitions:
-            self._apply_transitions(result, fps)
+            self._apply_transitions(project, result, fps)
         return result
 
     @staticmethod
@@ -572,31 +545,13 @@ class TimelineBuilder:
         if full_motion.is_empty():
             return None
 
-        lead_in = 0
-        if placed.index > 0 and placed.index - 1 < len(layout.transitions):
-            lead_in = layout.transitions[placed.index - 1].duration_frames or 0
-        lead_out = 0
-        if placed.index < len(layout.transitions):
-            lead_out = layout.transitions[placed.index].duration_frames or 0
-
-        outgoing_on_top = [
-            bool(choice.duration_frames and _prefers_outgoing_on_top(choice))
-            for choice in layout.transitions
-        ]
-        head_frames = 0 if placed.index == 0 or outgoing_on_top[placed.index - 1] else lead_in
-        tail_frames = lead_out if (
-            placed.index < len(layout.transitions) and outgoing_on_top[placed.index]
-        ) else 0
-
-        if placed.segment == SEGMENT_HEAD:
-            segment_start = 0
-        elif placed.segment == SEGMENT_TAIL:
-            segment_start = slide_frames - tail_frames
-        else:
-            segment_start = head_frames
-
-        if segment_start < 0:
-            segment_start = 0
+        segment_start = 0
+        if placed.segment == SEGMENT_TAIL:
+            segment_start = max(0, slide_frames - placed.length_frames)
+        elif placed.segment == SEGMENT_BODY and placed.index > 0:
+            incoming = layout.transitions[placed.index - 1]
+            if not wants_outgoing_on_top(incoming):
+                segment_start = incoming.duration_frames or 0
 
         def sample(channel, frame):
             """Sample a full-slide channel at an integer frame."""
@@ -645,7 +600,9 @@ class TimelineBuilder:
             pivot=shrink(full_motion.pivot),
         )
 
-    def _apply_transitions(self, result: BuildResult, fps: float) -> None:
+    def _apply_transitions(
+        self, project: SlideshowProject, result: BuildResult, fps: float
+    ) -> None:
         """Plan every transition and push the merged result into each comp."""
         layout = result.layout
         clips = layout.clips
@@ -656,14 +613,14 @@ class TimelineBuilder:
                 continue
             plans.append(
                 plan_transition(
-                    _concrete_choice(choice),
+                    choice,
                     fps=fps,
                     incoming_on_top=_incoming_on_top(layout, index),
                 )
             )
         result.transition_plans = plans
 
-        framing = self.project.framing
+        framing = project.framing
         frame_size = _timeline_frame_size(self.context.project)
 
         for position, placed in enumerate(clips):
@@ -678,21 +635,20 @@ class TimelineBuilder:
             if placed.lead_out_frames > 0 and placed.index < len(plans):
                 lead_out_plan = plans[placed.index]
 
-            motion = self._motion_for_segment(self.project, layout, placed, fps=fps)
+            motion = self._motion_for_segment(project, layout, placed, fps=fps)
 
             timeline_item = result.timeline_items[position]
             # Framing has to be applied to *every* segment of a slide, not
             # just the ones carrying a transition: a head that fills and a
             # body that fits would change size mid-slide, turning the
             # split-track seam into a visible jump.
+            sources = self._accumulated_backdrop_sources(project, result, placed.index, fps)
             clip_framing = self._framing_for(
                 timeline_item,
                 framing,
                 frame_size,
                 placed.track_index,
-                backdrop_sources=self._accumulated_backdrop_sources(
-                    result, placed.index, fps
-                ),
+                backdrop_sources=sources,
             )
             if (
                 lead_in_plan is None
@@ -725,9 +681,7 @@ class TimelineBuilder:
                     framing,
                     frame_size,
                     LOWER_TRACK,
-                    backdrop_sources=self._accumulated_backdrop_sources(
-                        result, placed.index, fps
-                    ),
+                    backdrop_sources=sources,
                 )
                 clip_framing = (
                     replace(lower_framing, backdrop_fades=True)
@@ -791,8 +745,12 @@ class TimelineBuilder:
             ),
         )
 
+    @staticmethod
     def _accumulated_backdrop_sources(
-        self, result: BuildResult, slide_index: int, fps: float = DEFAULT_TIMELINE_FPS
+        project: SlideshowProject,
+        result: BuildResult,
+        slide_index: int,
+        fps: float = DEFAULT_TIMELINE_FPS,
     ) -> List[Tuple[Any, ...]]:
         """Return the bounded, settled pile visible behind *slide_index*.
 
@@ -802,7 +760,7 @@ class TimelineBuilder:
         transition leaves it in place — a photo pushed, peeled or faded away
         has left the frame, so reappearing in the pile would be a pop.
         """
-        if self.project.framing.backdrop != "accumulate" or slide_index <= 0:
+        if project.framing.backdrop != "accumulate" or slide_index <= 0:
             return []
         plans = result.transition_plans or []
         sources: List[Tuple[Any, ...]] = []
@@ -815,21 +773,24 @@ class TimelineBuilder:
                 continue
             sources.append(
                 (
-                    _normalize_for_resolve(self.project.items[index].path),
+                    _normalize_for_resolve(project.items[index].path),
                     size[0],
                     size[1],
-                    self._final_pose(index, fps),
+                    TimelineBuilder._final_pose(project, index, fps),
                 )
             )
         return sources[-ACCUMULATE_MAX_DEPTH:]
 
-    def _final_pose(self, index: int, fps: float) -> Optional[Tuple[Any, ...]]:
+    @staticmethod
+    def _final_pose(
+        project: SlideshowProject, index: int, fps: float
+    ) -> Optional[Tuple[Any, ...]]:
         """Return slide *index*'s last displayed ``(center, size, angle, pivot)``."""
-        motion = self.project.motion_for(index)
+        motion = project.motion_for(index)
         if motion.is_static():
             return None
         slide_frames = seconds_to_frames(
-            self.project.effective_duration(self.project.items[index]), fps
+            project.effective_duration(project.items[index]), fps
         )
         if slide_frames <= 0:
             return None
@@ -872,7 +833,6 @@ def build_slideshow(project: SlideshowProject, **kwargs: Any) -> BuildResult:
 
 
 __all__ = [
-    "AUTO_FALLBACK_KIND",
     "DEFAULT_TIMELINE_FPS",
     "SEGMENT_BODY",
     "SEGMENT_HEAD",

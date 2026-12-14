@@ -52,7 +52,7 @@ class SlideshowDialog:
                 ]),
                 ui.Label({
                     "Text": "Images are sorted alphabetically (no subfolders). "
-                            "Auto currently uses dissolve.",
+                            "Auto mixes transitions, favoring dissolves and fades.",
                     "WordWrap": True,
                     "Weight": 0,
                 }),
@@ -67,7 +67,7 @@ class SlideshowDialog:
             raise RuntimeError("Resolve UI Manager could not create the SlideShowCreator dialog.")
         self.items = self.window.GetItems()
         self.items["Transition"].AddItems(
-            ["Auto (currently dissolve)", "None (hard cuts)"] + list(registered_kinds())
+            ["Auto (mix)", "None (hard cuts)"] + list(registered_kinds())
         )
         self.items["Transition"].CurrentIndex = self.transition_kinds.index("dissolve")
         self.window.On.SlideShowCreator.Close = self.close

@@ -4,8 +4,9 @@ Usage (Resolve must be running and have an open project):
     py -3.14 scripts\\build_demo_timeline.py <folder> [options]
 
 Options of note:
-    --transition KIND   transition between slides (default: dissolve).
+    --transition KIND   transition between slides (default: dissolve, auto for a mix).
                         Use ``--list-transitions`` to see them all.
+    --seed N            repeatable Auto mix (default: 0).
     --frames N          transition length in frames. Omit it and the length
                         is derived from the slide length, which is normal.
     --sweep             build one timeline that uses a *different* transition
@@ -94,6 +95,7 @@ def main(argv=None) -> int:
     p.add_argument(
         "--transition", default="dissolve", help="Transition kind between slides"
     )
+    p.add_argument("--seed", type=int, default=0, help="Seed for the Auto mix")
     p.add_argument(
         "--frames",
         type=int,
@@ -133,8 +135,9 @@ def main(argv=None) -> int:
     )
     args = p.parse_args(argv)
 
+    transition_kinds = ["auto"] + registered_kinds()
     if args.list_transitions:
-        for kind in registered_kinds():
+        for kind in transition_kinds:
             print(kind)
         return 0
 
@@ -180,11 +183,10 @@ def main(argv=None) -> int:
         print("No images found in {0}".format(args.folder), file=sys.stderr)
         return 2
 
-    if not args.sweep and args.transition not in registered_kinds() \
-            and args.transition != "none":
+    if not args.sweep and args.transition not in transition_kinds:
         print(
             "Unknown transition {0!r}. Known kinds: {1}".format(
-                args.transition, ", ".join(registered_kinds())
+                args.transition, ", ".join(transition_kinds)
             ),
             file=sys.stderr,
         )
@@ -195,7 +197,7 @@ def main(argv=None) -> int:
         name = "SSC Transition Sweep"
 
     project = SlideshowProject.from_paths(
-        paths, name=name, default_item_duration_seconds=args.seconds
+        paths, name=name, default_item_duration_seconds=args.seconds, seed=args.seed
     )
     project.default_transition = TransitionChoice(
         kind=args.transition, duration_frames=args.frames

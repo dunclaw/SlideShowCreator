@@ -18,6 +18,7 @@ animated transitions between every slide.
 
 - `slideshow.project_model` — the slideshow as data (24 transition kinds,
   motions, titles, audio settings, JSON persistence).
+- `slideshow.auto_mix` — seeded transition and motion choices made before layout.
 - `slideshow.layout` — pure placement maths: alternating V1/V2 tracks,
   record frames, clamped overlaps.
 - `slideshow.transitions` — plans each transition, then merges the two
@@ -58,8 +59,16 @@ Keep this checkout and venv in place; rerun installation if you move them.
 
 Images in the folder are sorted alphabetically; subfolders are not scanned.
 Supported extensions: JPG/JPEG, PNG, TIF/TIFF, BMP, WebP, HEIC (actual import
-support depends on Resolve). **Auto currently uses dissolve**, not an auto-mix.
-The existing builder controls framing and overlap exactly as in the CLI.
+support depends on Resolve). **Auto** favors dissolves and fades, avoids
+repeating adjacent effects, and reserves flourishes like page turns for
+longer stills. The transition selector doesn't turn on slide motion.
+
+The project JSON stores an integer `seed` (default `0`, including older
+projects). Rebuilding the same project with the same media and frame rate
+repeats the mix; change the seed for a different mix. Set `default_motion.kind`
+to `auto` for pans and zooms on stills of at least one second. Auto leaves
+video motion alone and uses gentler transitions on either side of video.
+Explicit transitions and motions override Auto.
 
 Each build saves a `project.json` before modifying Resolve, under
 `SlideShowCreator/projects/<build-id>` in the user's local application data
@@ -81,6 +90,7 @@ Try it against a running Resolve with an open project:
 
 ```
 py -3.14 scripts\build_demo_timeline.py <folder-of-images> --transition slide_left
+py -3.14 scripts\build_demo_timeline.py <folder-of-images> --transition auto --seed 14
 py -3.14 scripts\build_demo_timeline.py --list-transitions
 ```
 
@@ -89,8 +99,7 @@ run `py -3.14 scripts\live_check.py integration`. Other `live_check.py`
 subcommands investigate Fusion behavior and may edit compositions or add them
 to clips; run those only on a disposable timeline.
 
-Still to come: auto-mix, per-clip motion (Ken Burns), bulk duration fitting,
-titles, and soundtrack analysis / beat sync.
+Still to come: bulk duration fitting, titles, and soundtrack analysis / beat sync.
 
 ## Target environment
 

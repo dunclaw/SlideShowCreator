@@ -511,15 +511,36 @@ def test_apply_transitions_can_be_disabled():
         item.LoadFusionCompByName.assert_not_called()
 
 
-def test_auto_transitions_fall_back_to_a_concrete_kind():
-    ctx, project, mp, _new, _tl = _wire_mock_context()
-    _serve_one_at_a_time(mp, _mock_media(["s0.jpg", "s1.jpg"]))
+@pytest.fixture
+def applied_specs(monkeypatch):
+    specs = {}
+    apply = tb.apply_comp_spec
 
-    result = tb.TimelineBuilder(
-        _overlap_project(2, kind="auto"), context=ctx
-    ).build()
+    def capture(item, spec):
+        specs[item] = spec
+        return apply(item, spec)
 
-    assert result.transition_plans[0].kind == tb.AUTO_FALLBACK_KIND
+    monkeypatch.setattr(tb, "apply_comp_spec", capture)
+    return specs
+
+
+def test_auto_respects_video_metadata_even_without_a_source_length_cap(applied_specs):
+    ctx, _, mp, _, _ = _wire_mock_context()
+    _serve_one_at_a_time(mp, [
+        _media_with_properties({"Type": "Still"}),
+        _media_with_properties({"Type": "Video + Audio"}),
+    ])
+    project = _overlap_project(2, kind="auto")
+    project.seed = 42  # Push on stills, quieter on video despite the .jpg path.
+    project.default_motion = MotionChoice(kind="auto")
+
+    result = tb.TimelineBuilder(project, context=ctx, respect_source_length=False).build()
+
+    assert result.transition_plans[0].kind in {
+        "fade", "dissolve", "blur_dissolve", "fade_through_gray",
+    }
+    assert applied_specs[result.item_for_index(0)].motion is not None
+    assert applied_specs[result.item_for_index(1)].motion is None
 
 
 def test_build_raises_when_append_places_nothing():
@@ -617,7 +638,7 @@ def test_source_length_check_can_be_disabled():
 def test_unreadable_clip_properties_are_treated_as_unbounded():
     broken = MagicMock()
     broken.GetClipProperty.side_effect = Exception("PyRemoteObject says no")
-    assert tb._source_frame_count(broken) is None
+    assert tb._source_frame_count(broken, tb._media_type(broken)) is None
 
 
 # --------------------------------------------------------------------------- #
@@ -692,18 +713,40 @@ def test_v1_stays_gapless_when_sides_are_mixed():
     assert (middle.lead_in_frames, middle.lead_out_frames) == (24, 24)
 
 
-def test_auto_is_resolved_before_the_layout_decides_which_side_to_lift():
-    ctx, project, mp, _new, _tl = _wire_mock_context()
-    _serve_one_at_a_time(mp, _mock_media(["s0.jpg", "s1.jpg"]))
+def test_auto_mix_drives_duration_layering_split_motion_and_accumulated_pose(applied_specs):
+    ctx, _, mp, _, _ = _wire_mock_context()
+    _serve_one_at_a_time(mp, [
+        _media_with_properties({"Type": "Still", "Resolution": "1920x1080"}) for _ in range(3)
+    ])
 
-    # AUTO_FALLBACK_KIND is an ordinary incoming-on-top transition, so an
-    # auto boundary must produce a head, never a tail.
-    result = tb.TimelineBuilder(
-        _overlap_project(count=2, kind="auto", frames=24), context=ctx
-    ).build()
+    def append(infos):
+        item = MagicMock()
+        item.GetMediaPoolItem.return_value = infos[0]["mediaPoolItem"]
+        return [item]
 
-    assert [c.segment for c in result.layout.clips].count(tb.SEGMENT_TAIL) == 0
-    assert [c.segment for c in result.layout.clips].count(tb.SEGMENT_HEAD) == 1
+    mp.AppendToTimeline.side_effect = append
+    project = _overlap_project(kind="auto", frames=None)
+    project.seed = 14  # A dissolve followed by a page peel; different duration caps.
+    project.default_item_duration_seconds = 12
+    project.default_motion = MotionChoice(kind="auto")
+    project.framing = FramingSettings(backdrop="accumulate")
+    result = tb.TimelineBuilder(project, context=ctx).build()
+
+    expected = [("dissolve", 48), ("page_turn_away", 60)]
+    assert [(t.kind, t.duration_frames) for t in result.layout.transitions] == expected
+    assert [(p.kind, p.duration_frames) for p in result.transition_plans] == expected
+    assert result.transition_plans[1].outgoing.page_turn is not None
+    assert [c.segment for c in result.layout.segments_for_index(1)] == [
+        tb.SEGMENT_HEAD, tb.SEGMENT_BODY, tb.SEGMENT_TAIL,
+    ]
+    head, body, tail = [applied_specs[item] for item in result.items_for_index(1)]
+    assert head.motion.size[-1][1] == body.motion.size[0][1]
+    assert body.motion.size[-1][1] == tail.motion.size[0][1]
+    assert tail.page_turn is not None
+    first = applied_specs[result.item_for_index(0)].motion
+    assert first.size[0][1] > first.size[-1][1]  # Auto chose a zoom out.
+    (source,) = body.framing.backdrop_sources
+    assert source[3][:2] == (first.center[-1][1], first.size[-1][1])
 
 
 # --------------------------------------------------------------------------- #
@@ -840,8 +883,8 @@ class TestAccumulatedBackdropSources:
             )
             media_items.append(item)
 
-        sources = tb.TimelineBuilder(project)._accumulated_backdrop_sources(
-            tb.BuildResult(media_items=media_items), count - 1
+        sources = tb.TimelineBuilder._accumulated_backdrop_sources(
+            project, tb.BuildResult(media_items=media_items), count - 1
         )
 
         assert len(sources) == tb.ACCUMULATE_MAX_DEPTH
@@ -874,8 +917,8 @@ class TestAccumulatedBackdropSources:
             plan_transition(TransitionChoice(kind="dissolve", duration_frames=12)),
         ]
 
-        sources = tb.TimelineBuilder(project)._accumulated_backdrop_sources(
-            tb.BuildResult(media_items=self._media(3), transition_plans=plans), 2
+        sources = tb.TimelineBuilder._accumulated_backdrop_sources(
+            project, tb.BuildResult(media_items=self._media(3), transition_plans=plans), 2
         )
 
         assert [source[0][-5:] for source in sources] == ["1.jpg"]
@@ -888,14 +931,13 @@ class TestAccumulatedBackdropSources:
         project.items[0].motion = MotionChoice(
             kind="zoom_in", direction="center", zoom_amount=0.2, rotation_degrees=4.0
         )
-        builder = tb.TimelineBuilder(project)
         full = project.motion_for(0).plan_transform(
             tb.seconds_to_frames(project.effective_duration(project.items[0]), 24.0),
             fps=24.0,
         )
 
-        (source,) = builder._accumulated_backdrop_sources(
-            tb.BuildResult(media_items=self._media(2)), 1, fps=24.0
+        (source,) = tb.TimelineBuilder._accumulated_backdrop_sources(
+            project, tb.BuildResult(media_items=self._media(2)), 1, fps=24.0
         )
 
         center, size, angle, _pivot = source[3]
@@ -905,8 +947,8 @@ class TestAccumulatedBackdropSources:
 
     def test_non_accumulate_projects_do_not_build_loader_sources(self):
         project = SlideshowProject.from_paths([r"D:\photos\one.jpg"])
-        assert tb.TimelineBuilder(project)._accumulated_backdrop_sources(
-            tb.BuildResult(media_items=[MagicMock()]), 0
+        assert tb.TimelineBuilder._accumulated_backdrop_sources(
+            project, tb.BuildResult(media_items=[MagicMock()]), 0
         ) == []
 
 

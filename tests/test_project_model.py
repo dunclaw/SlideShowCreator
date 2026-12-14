@@ -238,6 +238,10 @@ class TestMotionChoice:
         assert motion.size[0][1] == pytest.approx(1.15)
         assert motion.size[-1][1] == pytest.approx(1.15)
 
+    def test_auto_cannot_be_rendered_without_the_project_mix(self):
+        with pytest.raises(ValueError, match="auto"):
+            MotionChoice(kind="auto").plan_transform(48)
+
     @pytest.mark.parametrize(
         "kind, direction",
         [
@@ -629,6 +633,7 @@ class TestJsonRoundTrip:
     def _make_full_project(self) -> SlideshowProject:
         return SlideshowProject(
             name="Hawaii 2024",
+            seed=73,
             default_item_duration_seconds=5.0,
             default_transition=TransitionChoice(kind="fade", duration_frames=18),
             default_motion=MotionChoice(kind="zoom_in", direction="center",
@@ -704,6 +709,11 @@ class TestJsonRoundTrip:
                 "name": "X",
             })
 
+    @pytest.mark.parametrize("seed", [None, True, 1.5, "random"])
+    def test_invalid_seed_is_not_silently_replaced(self, seed):
+        with pytest.raises(ValueError, match="seed"):
+            SlideshowProject.from_dict({"seed": seed})
+
     def test_from_dict_accepts_legacy_soundtrack_path_field(self):
         # Older saved projects had a top-level soundtrack_path string, no
         # AudioSettings block. Make sure those still load cleanly.
@@ -720,6 +730,7 @@ class TestJsonRoundTrip:
         # using all the documented defaults.
         loaded = SlideshowProject.from_dict({})
         assert loaded.name == "Slideshow"
+        assert loaded.seed == 0
         assert loaded.items == []
         assert loaded.default_item_duration_seconds == 4.0
         assert loaded.default_transition.kind == "dissolve"
